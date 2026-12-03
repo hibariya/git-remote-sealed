@@ -92,8 +92,9 @@ format version 3; 0.3.x cannot read it. There is no way back: a
 classic-only vault is a new vault.
 
 Once every vault you use is version 3, delete the classic key line from
-your identity file. `info` reminds you. Until then, a fresh clone on that
-device could be fooled by someone who breaks the classic key.
+your identity file. `info` reminds you. Until then, a fresh clone or a
+newly added remote URL on that device could be fooled by someone who
+breaks the classic key.
 
 A vault made by 0.4.0 starts post-quantum if your identity file has a
 post-quantum key, and warns if it does not.
