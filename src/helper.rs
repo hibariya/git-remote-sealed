@@ -141,7 +141,6 @@ impl Session {
             identities: Vec::new(),
             writer_config: WriterConfig {
                 own_recipients: Vec::new(),
-                legacy_recipients: Vec::new(),
                 chunk_bytes: 1,
             },
             report_object_format: false,

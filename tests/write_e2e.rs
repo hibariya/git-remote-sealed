@@ -965,7 +965,10 @@ fn info_prints_recipients_and_forget_needs_yes() {
     assert_ok(&out, "info after the first push");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains(&format!("recipients: {own} (this device)")),
+        text.contains(&format!(
+            "recipients: {}  classic (this device)",
+            sealed::keys::fingerprint(&own)
+        )),
         "{text}"
     );
     let gen1 = lab.remote.tip("main");

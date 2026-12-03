@@ -913,14 +913,17 @@ fn enrolled_recipients_can_each_clone_and_info_lists_them() {
     let text = lab.cli_ok(&src.dir, &["info", "origin"]);
     assert!(
         text.contains(&format!(
-            "recipients: {} (this device)",
-            lab.identity.to_public()
+            "recipients: {}  classic (this device)",
+            lab.identity.to_public().fingerprint()
         )),
         "{text}"
     );
     for r in [&second, &third] {
         assert!(
-            text.contains(&format!("recipients: {}\n", r.to_public())),
+            text.contains(&format!(
+                "recipients: {}  classic\n",
+                r.to_public().fingerprint()
+            )),
             "{text}"
         );
     }

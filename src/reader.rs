@@ -941,10 +941,10 @@ mod tests {
         };
         assert_eq!(outcome(stanzas(2)), Ok(()));
         let more = check_declared_recipients(&m, stanzas(3).as_ref()).expect_err("3 stanzas");
-        assert_eq!((more.declared, more.stanzas.x25519()), (2, 3));
+        assert_eq!((more.declared, more.stanzas.total()), (2, 3));
         assert_eq!(more.consequence(), "an undeclared key can read it");
         let fewer = check_declared_recipients(&m, stanzas(1).as_ref()).expect_err("1 stanza");
-        assert_eq!((fewer.declared, fewer.stanzas.x25519()), (2, 1));
+        assert_eq!((fewer.declared, fewer.stanzas.total()), (2, 1));
         assert_eq!(fewer.consequence(), "a declared recipient cannot read it");
         assert_eq!(outcome(None), Ok(()), "unreadable header: no check");
 

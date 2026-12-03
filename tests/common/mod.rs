@@ -325,7 +325,12 @@ impl VaultRemote {
 
 /// §3: the ASCII decimal version plus a single LF.
 pub fn add_hint(files: &mut Vec<(String, Vec<u8>)>) {
-    files.push(("sealed-format".into(), b"2\n".to_vec()));
+    add_hint_version(files, 2);
+}
+
+/// As `add_hint`, for any version.
+pub fn add_hint_version(files: &mut Vec<(String, Vec<u8>)>, version: u64) {
+    files.push(("sealed-format".into(), format!("{version}\n").into_bytes()));
 }
 
 /// §4.2: split ciphertext into `n` nonempty parts at uneven, arbitrary
@@ -393,6 +398,24 @@ pub fn identity_file(dir: &Path, identity: &Identity) -> PathBuf {
     identity_file_named(dir, "key.txt", identity)
 }
 
+/// (Re)write an identity file holding several identities, in order — a
+/// device during the move to post-quantum keys holds both kinds.
+pub fn identities_file(dir: &Path, name: &str, identities: &[&Identity]) -> PathBuf {
+    let path = dir.join(name);
+    let text: String = identities
+        .iter()
+        .map(|i| {
+            format!(
+                "# public key: {}\n{}\n",
+                i.to_public().fingerprint(),
+                i.to_secret_string().expose_secret()
+            )
+        })
+        .collect();
+    fs::write(&path, text).expect("write identity file");
+    path
+}
+
 /// As `identity_file`, under a chosen file name (several identities in one
 /// scratch directory).
 pub fn identity_file_named(dir: &Path, name: &str, identity: &Identity) -> PathBuf {
@@ -441,8 +464,8 @@ pub fn sealed_git(
     cmd.output().expect("git must be runnable")
 }
 
-/// Run the binary's subcommands (`info`, `enroll`, `revoke`, `upgrade`,
-/// `compact`, `forget`) inside `cwd`.
+/// Run the binary's subcommands (`info`, `enroll`, `revoke`, `rekey`,
+/// `compact`, `forget`, ...) inside `cwd`.
 pub fn cli(cwd: &Path, identity: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-remote-sealed"));
     cmd.args(args)

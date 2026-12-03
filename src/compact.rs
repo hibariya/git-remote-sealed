@@ -23,14 +23,16 @@
 //!
 //! Changing the recipient set is a compaction too (§9.1 `enroll` /
 //! `revoke`: the rewritten manifest carries the new set and everything is
-//! encrypted to it), and so is the upgrade of a pre-recipient vault (§9.2:
-//! the manifest gains its `recipient` lines). `SetChange` selects which.
+//! encrypted to it), and so is replacing the whole set (§9.3 `rekey`:
+//! the new set's type decides the version, so this is how a vault moves
+//! to version 3, and it records the set of a pre-recipient vault).
+//! `SetChange` selects which.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::keys::{Identity, Recipient};
+use crate::keys::{Identity, Kind, Recipient};
 
 use crate::bundling::{self, BundleSpec, Stored};
 use crate::manifest::{BundleRecord, Manifest, MAX_COUNTER};
@@ -39,7 +41,7 @@ use crate::pinstore::WritePins;
 use crate::reader::{self, Inspection, Prepared, RecipientMismatch};
 use crate::vaultrepo::{PushOutcome, VaultRepo};
 use crate::writer::{
-    self, build_commit, preserved_entries, LegacyCheck, WriteError, WriterConfig, MAX_ATTEMPTS,
+    self, build_commit, preserved_entries, WriteError, WriterConfig, MAX_ATTEMPTS,
     MAX_INDETERMINATE_ATTEMPTS,
 };
 
@@ -52,6 +54,11 @@ pub struct CompactReport {
     pub attempts: usize,
     /// The recipient set the new generation declares and is encrypted to.
     pub recipients: BTreeSet<String>,
+    /// Its format version (§5): the old one, unless a §9.3 replacement
+    /// moved it.
+    pub format: u64,
+    /// The version of the generation this one replaced.
+    pub previous_format: u64,
     /// §5: the mismatch the generation this one replaced had, when this
     /// was a `SetChange::Keep { repair: true }` that found one.
     pub repaired: Option<RecipientMismatch>,
@@ -70,15 +77,35 @@ pub enum SetChange {
     /// §9.1: set ∪ {key}.
     Enroll(Recipient),
     /// §9.1: set \ {key}; removing one of this device's own recipients
-    /// needs `yes` (the device loses read access to the result).
-    Revoke { key: Recipient, yes: bool },
-    /// §9.2: a pre-recipient vault gains `recipient` lines = this device's
-    /// configured set (`WriterConfig::upgrade_set`), whose size must equal
-    /// the manifest ciphertext's X25519 stanza count; `yes` accepts a
-    /// SMALLER set (a lost device: whoever held the missing key is locked
-    /// out) and the set when that count cannot be determined. A larger
-    /// set is refused regardless: it is a stale configuration.
-    Upgrade { yes: bool },
+    /// needs `yes` (the device loses read access to the result). `key` is
+    /// the recipient string or its §5 fingerprint: a member of the set is
+    /// named by either (a post-quantum key is too long to type).
+    Revoke { key: String, yes: bool },
+    /// §9.3 (`rekey`): the whole set, named by the user, plus this
+    /// device's own key of that type (the rekey ADR). Its type decides the
+    /// version. Without `yes` nothing is written: the result is the
+    /// `Plan`, which says what would change.
+    Replace { keys: Vec<Recipient>, yes: bool },
+}
+
+/// What a §9.3 replacement would do: shown before anything is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub from_version: u64,
+    pub to_version: u64,
+    /// The current set (empty for a pre-recipient vault).
+    pub old: BTreeSet<String>,
+    pub new: BTreeSet<String>,
+    /// How many keys the current manifest ciphertext is encrypted to,
+    /// when that can be told (§9.3's count check).
+    pub old_count: Option<usize>,
+}
+
+impl Plan {
+    /// §9.3: fewer keys than the vault is encrypted to now.
+    pub fn is_smaller(&self) -> bool {
+        self.old_count.is_some_and(|n| self.new.len() < n)
+    }
 }
 
 /// The result of `compact`: a new generation, or nothing to do (an
@@ -87,7 +114,11 @@ pub enum SetChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Compaction {
     Done(CompactReport),
-    NothingToDo { recipients: BTreeSet<String> },
+    NothingToDo {
+        recipients: BTreeSet<String>,
+    },
+    /// A `Replace` without `yes`: nothing written.
+    Planned(Plan),
 }
 
 /// §9: compact the vault from the repository at `source_git_dir`, with the
@@ -111,8 +142,8 @@ pub fn compact(
         };
         // The set the new generation declares and is encrypted to. Decided
         // per attempt: a retry reads a newer manifest, whose set may differ.
-        let mut warnings = Vec::new();
-        let recipients = match new_set(&p, cfg, change, &mut warnings)? {
+        let warnings = Vec::new();
+        let (recipients, format) = match new_set(&p, cfg, change)? {
             Some(set) => set,
             None => {
                 return Ok(Compaction::NothingToDo {
@@ -122,6 +153,17 @@ pub fn compact(
         };
         let declared: BTreeSet<String> = recipients.iter().map(ToString::to_string).collect();
         let m = p.manifest();
+        if let SetChange::Replace { yes: false, .. } = change {
+            // §9.3: show the set by fingerprint before recording it. Nothing
+            // was applied or pinned: this read was listing-only.
+            return Ok(Compaction::Planned(Plan {
+                from_version: m.format,
+                to_version: format,
+                old: m.recipients.clone(),
+                new: declared,
+                old_count: p.manifest_stanzas().map(|h| h.total()),
+            }));
+        }
         if local_format != m.object_format.as_str() {
             return Err(WriteError::ObjectFormatMismatch {
                 vault: m.object_format,
@@ -141,8 +183,8 @@ pub fn compact(
             .filter(|c| *c <= MAX_COUNTER)
             .ok_or(WriteError::CounterExhausted)?;
         let mut manifest = Manifest {
-            // §9.1: a set change keeps the version.
-            format: m.format,
+            // §9.1: a set change keeps the version; §9.3 sets it.
+            format,
             object_format: m.object_format,
             vault_id: m.vault_id.clone(),
             counter,
@@ -236,6 +278,8 @@ pub fn compact(
                     allocated,
                     attempts: attempt,
                     recipients: declared,
+                    format,
+                    previous_format: m.format,
                     repaired: p.recipient_mismatch().cloned(),
                     warnings,
                 }));
@@ -268,44 +312,52 @@ pub fn compact(
     })
 }
 
-/// The recipient set the new generation gets, or `None` when the change
-/// is already in effect.
+/// The recipient set the new generation gets and its version, or `None`
+/// when the change is already in effect.
 fn new_set(
     p: &Prepared,
     cfg: &WriterConfig,
     change: &SetChange,
-    warnings: &mut Vec<String>,
-) -> Result<Option<Vec<Recipient>>, WriteError> {
+) -> Result<Option<(Vec<Recipient>, u64)>, WriteError> {
     // §7.3 first, whatever the change: a manifest with unknown lines is not
     // rewritten by anyone.
     if p.writer_must_be_read_only() {
         return Err(WriteError::ReadOnlyVault);
     }
     let m = p.manifest();
-    match (change, m.is_pre_recipient()) {
-        // §9.2: the one write a pre-recipient vault takes...
-        (SetChange::Upgrade { yes }, true) => return upgrade_set(p, cfg, *yes, warnings).map(Some),
-        // ...and it is idempotent: a vault that records its set is left alone.
-        (SetChange::Upgrade { .. }, false) => return Ok(None),
-        // §5/§9.1: every other change is refused there; §9.2 comes first.
-        (_, true) => return Err(writer::pre_recipient_refusal(p, cfg)),
-        (_, false) => {}
+    if let SetChange::Replace { keys, .. } = change {
+        return replacement(m, cfg, keys);
+    }
+    // §5/§8: every other change is refused on a pre-recipient vault; §9.3
+    // comes first.
+    if m.is_pre_recipient() {
+        return Err(writer::pre_recipient_refusal(p));
     }
     let mut set: BTreeSet<String> = m.recipients.clone();
-    let mut check = LegacyCheck::Existing;
     match change {
         SetChange::Keep { .. } => {}
         SetChange::Enroll(key) => {
+            // §9.1 keeps the version, so the key must be of the vault's type.
+            if Kind::for_version(m.format) != Some(key.kind()) {
+                return Err(WriteError::WrongKindForVault {
+                    fingerprint: key.fingerprint(),
+                    key: key.kind(),
+                    vault_version: m.format,
+                });
+            }
             if !set.insert(key.to_string()) {
                 return Ok(None);
             }
         }
         SetChange::Revoke { key, yes } => {
-            let key_s = key.to_string();
-            if !set.remove(&key_s) {
+            let Some(key_s) = set
+                .iter()
+                .find(|r| *r == key || crate::keys::fingerprint(r) == *key)
+                .cloned()
+            else {
                 return Ok(None);
-            }
-            check = LegacyCheck::Revoke(key_s.clone());
+            };
+            set.remove(&key_s);
             // §9.1: the new set MUST be non-empty.
             if set.is_empty() {
                 return Err(WriteError::EmptyRecipientSet);
@@ -314,68 +366,46 @@ fn new_set(
             // implementations SHOULD require explicit confirmation.
             let own = cfg.own_recipients.iter().any(|r| r.to_string() == key_s);
             if own && !*yes {
-                return Err(WriteError::RevokeOwnKeyNeedsYes { key: key_s });
-            }
-        }
-        SetChange::Upgrade { .. } => unreachable!("returned above"),
-    }
-    // The legacy list is judged against the set this generation declares —
-    // except that a revoke may remove a key the list still names.
-    warnings.extend(writer::check_legacy_config(&set, cfg, check)?);
-    // Every member is the manifest's (§5: whom to encrypt to) or the
-    // change's key, an age recipient either way; parsing the set is what
-    // refuses a manifest member this implementation cannot encrypt to.
-    Ok(Some(writer::recipients_of(&set)?))
-}
-
-/// §9.2: the set an upgrade records — this device's configured set,
-/// checked against the manifest ciphertext's recipient count.
-fn upgrade_set(
-    p: &Prepared,
-    cfg: &WriterConfig,
-    yes: bool,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<Recipient>, WriteError> {
-    let set = cfg.upgrade_set();
-    let would_record: Vec<String> = set.iter().map(ToString::to_string).collect();
-    match p.manifest_stanzas() {
-        // The count can be determined. A larger set is a stale
-        // configuration and is refused outright; a smaller one locks a
-        // current reader out, which is exactly what a lost device needs
-        // and what nothing else should do — so it takes `yes`.
-        Some(h) if h.other() == 0 => {
-            let stanzas = h.x25519();
-            if set.len() < stanzas && yes {
-                warnings.push(format!(
-                    "recorded {} recipient(s) for a vault that was encrypted to {stanzas}: the {} key(s) not recorded can no longer read it",
-                    set.len(),
-                    stanzas - set.len()
-                ));
-            } else if set.len() != stanzas {
-                return Err(WriteError::UpgradeCountMismatch {
-                    would_record,
-                    stanzas,
+                return Err(WriteError::RevokeOwnKeyNeedsYes {
+                    key: crate::keys::fingerprint(&key_s),
                 });
             }
         }
-        // Non-X25519 stanzas: the size cannot be checked; the user
-        // confirms the set explicitly.
-        Some(h) if !yes => {
-            return Err(WriteError::UpgradeCountUnknown {
-                would_record,
-                stanzas: h.clone(),
-            });
-        }
-        // No readable header at all. Impossible for a manifest that
-        // just decrypted, but §9.2 says "cannot be determined" means
-        // confirm, not proceed.
-        None if !yes => {
-            return Err(WriteError::UpgradeCountUnknown {
-                would_record,
-                stanzas: crate::crypt::HeaderStanzas::default(),
-            });
-        }
-        _ => {}
+        SetChange::Replace { .. } => unreachable!("returned above"),
     }
-    Ok(set)
+    // Every member is the manifest's (§5: whom to encrypt to) or the
+    // change's key, an age recipient either way; parsing the set is what
+    // refuses a manifest member this implementation cannot encrypt to.
+    Ok(Some((writer::recipients_of(&set)?, m.format)))
+}
+
+/// §9.3: the new set is the keys named plus this device's own key of their
+/// type; one type; its version never lower than the vault's; equal set
+/// and version write nothing.
+fn replacement(
+    m: &Manifest,
+    cfg: &WriterConfig,
+    keys: &[Recipient],
+) -> Result<Option<(Vec<Recipient>, u64)>, WriteError> {
+    let kinds: BTreeSet<Kind> = keys.iter().map(Recipient::kind).collect();
+    let kind = match kinds.len() {
+        // No key named at all: the set is this device's own key only, of
+        // the vault's type.
+        0 => Kind::for_version(m.format).unwrap_or(Kind::X25519),
+        1 => *kinds.iter().next().expect("one kind"),
+        _ => return Err(WriteError::MixedKinds),
+    };
+    let own = cfg.own_of_kind(kind);
+    if own.is_empty() {
+        return Err(WriteError::NoOwnKeyOfKind(kind));
+    }
+    let to = kind.version();
+    if to < m.format {
+        return Err(WriteError::LowerVersion { from: m.format, to });
+    }
+    let set: BTreeSet<String> = own.iter().chain(keys).map(ToString::to_string).collect();
+    if set == m.recipients && to == m.format {
+        return Ok(None);
+    }
+    Ok(Some((writer::recipients_of(&set)?, to)))
 }

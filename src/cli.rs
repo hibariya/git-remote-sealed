@@ -5,14 +5,16 @@
 //!   file, this device's recipient(s), what the pin remembers, and the
 //!   recipient set the vault's manifest declares (a listing-only read, §6
 //!   steps 1–4, which persists nothing);
-//! - `enroll <age1…> [<remote-or-url>]` — §9.1: add a recipient and compact,
-//!   so the whole history is readable by it;
-//! - `revoke [--yes] <age1…> [<remote-or-url>]` — §9.1: remove a recipient
-//!   and compact; `--yes` is required to remove this device's own key;
-//! - `upgrade [--yes] [<remote-or-url>]` — §9.2: record the recipient set
-//!   in a vault written before the manifest declared one; `--yes` accepts
-//!   a smaller set than the vault is encrypted to (a lost device) and the
-//!   set when the ciphertext's recipient count cannot be determined;
+//! - `enroll <key-or-file> [<remote-or-url>]` — §9.1: add a recipient and
+//!   compact, so the whole history is readable by it;
+//! - `revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]` — §9.1:
+//!   remove a recipient (named by its key or its §5 fingerprint) and
+//!   compact; `--yes` is required to remove this device's own key;
+//! - `rekey [--yes] <key-or-file>... [<remote-or-url>]` — §9.3: replace the
+//!   whole set (this device's key of that type is added). The keys' type
+//!   decides the version: this is how a vault becomes post-quantum.
+//!   Without `--yes` it only prints the plan;
+//! - `upgrade` — removed; says to use `rekey` (the drop-upgrade ADR);
 //! - `forget --yes [<remote-or-url>]` — §7.5: discard this repository's
 //!   mirror and vault binding for that remote, and the vault's pin and
 //!   sequence memory unless another remote URL of this repository is still
@@ -32,9 +34,9 @@ use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::keys::Recipient;
+use crate::keys::{Kind, Recipient};
 
-use crate::compact::{self, Compaction, SetChange};
+use crate::compact::{self, Compaction, Plan, SetChange};
 use crate::helper::strip_scheme;
 use crate::pinstore::{PinError, PinStore};
 use crate::reader::{self, Inspection};
@@ -67,10 +69,15 @@ pub enum Command {
         yes: bool,
         remote: Option<String>,
     },
-    Upgrade {
+    /// §9.3. `args` are keys, recipient files, or `-` (stdin), and
+    /// optionally a remote last: which is which needs the repository, so
+    /// `run` splits them.
+    Rekey {
+        args: Vec<String>,
         yes: bool,
-        remote: Option<String>,
     },
+    /// Removed in 0.4.0; kept for one release to point to `rekey`.
+    Upgrade,
     /// `--version` / `-V`. Prints the tool version AND the format version,
     /// because "which helper is on this PATH" is a question about the
     /// FORMAT first: a helper speaking version 1 against a version 2 vault
@@ -97,11 +104,14 @@ pub enum CliError {
     ForgetRefused {
         remote: String,
     },
-    /// `enroll`/`revoke` with something that is not an age recipient.
+    /// `enroll`/`revoke`/`rekey` with something that is not an age
+    /// recipient. `token` is shortened: a post-quantum key is long.
     BadRecipient {
         token: String,
         detail: String,
     },
+    /// `upgrade` is gone.
+    UpgradeRemoved,
     Io(String),
 }
 
@@ -127,7 +137,14 @@ impl fmt::Display for CliError {
             ),
             CliError::BadRecipient { token, detail } => write!(
                 f,
-                "{token:?} is not an age recipient ({detail}); expected the PUBLIC half of a key, `age1...`"
+                "{token} is not an age recipient ({detail}); expected the PUBLIC half of a key (`age1...` or `age1pq1...`), \
+                 or a file of them, one per line"
+            ),
+            CliError::UpgradeRemoved => write!(
+                f,
+                "`upgrade` was removed in 0.4.0. To record the keys of a vault written before 0.3.0, name every key it should have:\n\
+                 \x20   git-remote-sealed rekey <key-or-file>... [<remote>]\n\
+                 This device's own key is added for you. Run it without --yes first to see the plan"
             ),
             CliError::Io(e) => write!(f, "I/O error: {e}"),
         }
@@ -159,21 +176,20 @@ impl From<PinError> for CliError {
 
 pub const USAGE: &str = "usage: git-remote-sealed <remote> <url>            (invoked by git)\n\
        git-remote-sealed info [<remote-or-url>]\n\
-       git-remote-sealed enroll <age1...> [<remote-or-url>]\n\
-       git-remote-sealed revoke [--yes] <age1...> [<remote-or-url>]\n\
-       git-remote-sealed upgrade [--yes] [<remote-or-url>]\n\
+       git-remote-sealed enroll <key-or-file> [<remote-or-url>]\n\
+       git-remote-sealed revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]\n\
+       git-remote-sealed rekey [--yes] <key-or-file>... [<remote-or-url>]\n\
        git-remote-sealed compact [--repair] [<remote-or-url>]\n\
        git-remote-sealed forget --yes [<remote-or-url>]\n\
        git-remote-sealed --version | --help\n\
 \n\
   info      show the identity, the pin, and the recipients the vault records\n\
-  enroll    add a recipient (a device or a recovery key, its PUBLIC age1... half)\n\
-            and compact, so the whole history becomes readable by it\n\
+  enroll    add a recipient (a device or a recovery key, the PUBLIC half of\n\
+            its key) and compact, so the whole history becomes readable by it\n\
   revoke    remove a recipient and compact (--yes to remove this device's own)\n\
-  upgrade   record the recipient set in a vault written before 0.3.0; it must\n\
-            match the number of keys the vault is encrypted to (--yes to record\n\
-            fewer, locking a lost device out, or when that number cannot be\n\
-            determined)\n\
+  rekey     replace the whole recipient list (this device's key is added);\n\
+            post-quantum keys make the vault post-quantum. Prints the plan;\n\
+            --yes writes it. Every device not listed loses access\n\
   compact   rewrite the vault as one snapshot; deleted history leaves the host\n\
             (--repair: also when the vault is encrypted to a different set\n\
             than its manifest declares, which every other command refuses)\n\
@@ -181,7 +197,8 @@ pub const USAGE: &str = "usage: git-remote-sealed <remote> <url>            (inv
 \n\
   The identity comes from SEALED_IDENTITY or `git config sealed.identity`.\n\
   Recipients live in the vault's manifest, not in config; the first push\n\
-  declares this device's key, `enroll` adds the others.";
+  declares this device's key, `enroll` adds the others. A key argument is\n\
+  a key, a file of keys (one per line, # comments), or - for stdin.";
 
 /// Recognize a subcommand invocation. `None` = not a subcommand (git's
 /// `<remote> <url>` form). A remote literally named like a subcommand
@@ -209,10 +226,11 @@ pub fn parse_args(args: &[String]) -> Option<Result<Command, CliError>> {
             yes: p.has(YES),
             remote: p.remote(1),
         }),
-        "upgrade" => positional(rest, 0, 1, &[YES]).map(|p| Command::Upgrade {
+        "rekey" => positional(rest, 0, usize::MAX, &[YES]).map(|p| Command::Rekey {
             yes: p.has(YES),
-            remote: p.remote(0),
+            args: p.args,
         }),
+        "upgrade" => Ok(Command::Upgrade),
         // Before the `<remote> <url>` fallthrough: git never invokes a
         // remote helper with these, and a vault URL cannot look like one.
         "--version" | "-V" if rest.is_empty() => Ok(Command::Version),
@@ -253,7 +271,7 @@ fn positional(rest: &[String], min: usize, max: usize, flags: &[&str]) -> Result
     for a in rest {
         if flags.contains(&a.as_str()) {
             parsed.flags.insert(a.clone());
-        } else if a.starts_with('-') {
+        } else if a.starts_with('-') && a != "-" {
             return Err(CliError::Usage(USAGE.into()));
         } else {
             parsed.args.push(a.clone());
@@ -273,16 +291,20 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<(), CliError> {
             change_set(remote.as_deref(), SetChange::Keep { repair }, out)
         }
         Command::Enroll { key, remote } => {
-            let key = parse_recipient(&key)?;
+            let key = one_key(&key)?;
             change_set(remote.as_deref(), SetChange::Enroll(key), out)
         }
         Command::Revoke { key, yes, remote } => {
-            let key = parse_recipient(&key)?;
+            // A fingerprint names a member of the set; anything else is a key.
+            let key = if is_fingerprint(&key) {
+                key
+            } else {
+                one_key(&key)?.to_string()
+            };
             change_set(remote.as_deref(), SetChange::Revoke { key, yes }, out)
         }
-        Command::Upgrade { yes, remote } => {
-            change_set(remote.as_deref(), SetChange::Upgrade { yes }, out)
-        }
+        Command::Rekey { args, yes } => rekey(&args, yes, out),
+        Command::Upgrade => Err(CliError::UpgradeRemoved),
         Command::Version => writeln!(
             out,
             "git-remote-sealed {} (sealed vault formats {})",
@@ -423,7 +445,7 @@ fn info(remote: Option<&str>, out: &mut dyn Write) -> Result<(), CliError> {
     let mut text = String::new();
     match declared_recipients(&settings, &url) {
         Ok(Some(set)) if set.is_empty() => text.push_str(
-            "recipients: not recorded in this vault yet (run `git-remote-sealed upgrade`)\n",
+            "recipients: not recorded in this vault yet (record them with `git-remote-sealed rekey`)\n",
         ),
         Ok(Some(set)) => {
             for r in &set {
@@ -451,13 +473,23 @@ fn emit(out: &mut dyn Write, text: &str) -> Result<(), CliError> {
         .map_err(|e| CliError::Io(e.to_string()))
 }
 
-/// A recipient, marked when it is one of this device's own.
+/// A recipient as people compare it (§5): its fingerprint and type, marked
+/// when it is one of this device's own. Never the whole key: a
+/// post-quantum one is about 1,960 characters.
 fn marked(recipient: &str, own: &BTreeSet<String>) -> String {
-    if own.contains(recipient) {
-        format!("{recipient} (this device)")
+    let kind = match Recipient::from_str(recipient) {
+        Ok(r) => match r.kind() {
+            Kind::X25519 => "classic",
+            Kind::Pq => "post-quantum",
+        },
+        Err(_) => "other type",
+    };
+    let mine = if own.contains(recipient) {
+        " (this device)"
     } else {
-        recipient.to_owned()
-    }
+        ""
+    };
+    format!("{}  {kind}{mine}", crate::keys::fingerprint(recipient))
 }
 
 /// The recipient set the vault's manifest declares (`None` = empty vault).
@@ -472,17 +504,189 @@ fn declared_recipients(
     }
 }
 
+/// A key argument (the rekey ADR): `-` reads stdin, a path names a file in
+/// age's recipients-file shape (one key per line, `#` comments, blank
+/// lines), anything else is a key.
+fn keys_of(arg: &str) -> Result<Vec<Recipient>, CliError> {
+    let text = if arg == "-" {
+        let mut t = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut t)
+            .map_err(|e| CliError::Io(format!("stdin: {e}")))?;
+        t
+    } else if Path::new(arg).is_file() {
+        std::fs::read_to_string(arg).map_err(|e| CliError::Io(format!("{arg}: {e}")))?
+    } else {
+        return parse_recipient(arg).map(|r| vec![r]);
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(parse_recipient)
+        .collect()
+}
+
+/// `enroll` and `revoke` take one key, given any way `keys_of` reads.
+fn one_key(arg: &str) -> Result<Recipient, CliError> {
+    let mut keys = keys_of(arg)?;
+    match keys.len() {
+        1 => Ok(keys.remove(0)),
+        n => Err(CliError::Usage(format!(
+            "{arg} holds {n} keys; enroll and revoke take one (to replace the whole list, use rekey)"
+        ))),
+    }
+}
+
+/// §5's fingerprint shape: four groups of four base32 characters.
+fn is_fingerprint(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == 4
+        && groups.iter().all(|g| {
+            g.len() == 4
+                && g.bytes()
+                    .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+        })
+}
+
+/// Whether a `rekey` argument is a key source (vs. the remote).
+fn is_key_source(arg: &str) -> bool {
+    arg == "-" || Path::new(arg).is_file() || Recipient::from_str(arg).is_ok()
+}
+
 fn parse_recipient(token: &str) -> Result<Recipient, CliError> {
     Recipient::from_str(token).map_err(|detail| CliError::BadRecipient {
-        token: token.to_owned(),
-        detail: detail.to_string(),
+        token: shorten(token),
+        detail,
     })
 }
 
-/// `compact`, `enroll`, `revoke`, `upgrade`: a compaction (§9), with the
-/// set changed per `change` (§9.1, §9.2), reported with the recorded keys
-/// in full — they are what the other devices must be able to see in
-/// `info`.
+/// A token for an error message: whole when short, else its ends.
+fn shorten(token: &str) -> String {
+    if token.chars().count() <= 70 {
+        return format!("{token:?}");
+    }
+    let head: String = token.chars().take(20).collect();
+    let tail: String = token
+        .chars()
+        .rev()
+        .take(10)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head}...{tail} ({} characters)", token.chars().count())
+}
+
+/// A key or fingerprint argument as messages show it: a fingerprint.
+fn shown(key_or_fingerprint: &str) -> String {
+    if is_fingerprint(key_or_fingerprint) {
+        key_or_fingerprint.to_owned()
+    } else {
+        crate::keys::fingerprint(key_or_fingerprint)
+    }
+}
+
+fn version_label(v: u64) -> String {
+    match Kind::for_version(v) {
+        Some(k) => format!("version {v}, {}", k.describe()),
+        None => format!("version {v}"),
+    }
+}
+
+/// §9.3: what a replacement would do, by fingerprint.
+fn plan_text(label: &str, plan: &Plan, own: &BTreeSet<String>) -> String {
+    let mut t = String::new();
+    if plan.from_version == plan.to_version {
+        t.push_str(&format!("{label}: {}\n", version_label(plan.to_version)));
+    } else {
+        t.push_str(&format!(
+            "{label}: {} -> {}\n",
+            version_label(plan.from_version),
+            version_label(plan.to_version)
+        ));
+    }
+    let section = |t: &mut String, title: &str, keys: Vec<&String>| {
+        if !keys.is_empty() {
+            t.push_str(&format!("{title} {} key(s):\n", keys.len()));
+            for k in keys {
+                t.push_str(&format!("    {}\n", marked(k, own)));
+            }
+        }
+    };
+    section(&mut t, "remove", plan.old.difference(&plan.new).collect());
+    section(&mut t, "keep", plan.old.intersection(&plan.new).collect());
+    section(&mut t, "add", plan.new.difference(&plan.old).collect());
+    if plan.old.is_empty() {
+        t.push_str(&format!(
+            "(this vault has not recorded its keys; it is encrypted to {} key(s) now)\n",
+            plan.old_count
+                .map_or_else(|| "an unknown number of".to_owned(), |n| n.to_string())
+        ));
+    }
+    if plan.is_smaller() {
+        let n = plan.old_count.unwrap_or_default();
+        t.push_str(&format!(
+            "The vault is encrypted to {n} key(s) now and the new list has {}: the {} left out can no longer read what this writes.\n",
+            plan.new.len(),
+            n - plan.new.len()
+        ));
+    }
+    t.push_str(
+        "Every key not in the new list loses access to the result; a recovery key is the one people forget.\n\
+         Compare the fingerprints with what each device shows under `git-remote-sealed info`.\n",
+    );
+    t
+}
+
+/// `rekey` (§9.3): the plan without `--yes`; with it, the plan and then
+/// the write.
+fn rekey(args: &[String], yes: bool, out: &mut dyn Write) -> Result<(), CliError> {
+    let settings = Settings::load()?;
+    // The remote, if any, is the last argument and not a key source.
+    let (sources, remote) = match args.split_last() {
+        Some((last, rest)) if !is_key_source(last) => (rest, Some(last.as_str())),
+        _ => (args, None),
+    };
+    let mut keys = Vec::new();
+    for a in sources {
+        keys.extend(keys_of(a)?);
+    }
+    let (label, url) = resolve_remote(&settings.git_dir, remote)?;
+    let vault = VaultRepo::open(&settings.git_dir, &url)?;
+    let cfg = settings.writer_config();
+    let own: BTreeSet<String> = cfg.own_recipients.iter().map(ToString::to_string).collect();
+    let plan = match compact::compact(
+        &vault,
+        &settings.git_dir,
+        &settings.identities,
+        &cfg,
+        &SetChange::Replace {
+            keys: keys.clone(),
+            yes: false,
+        },
+    )? {
+        Compaction::Planned(plan) => plan,
+        Compaction::NothingToDo { recipients } => {
+            return emit(
+                out,
+                &format!(
+                    "{label} already has exactly these {} key(s) at this version; nothing to do.\n",
+                    recipients.len()
+                ),
+            )
+        }
+        Compaction::Done(_) => unreachable!("a plan writes nothing"),
+    };
+    emit(out, &plan_text(&label, &plan, &own))?;
+    if !yes {
+        return emit(out, "Nothing written. Run again with --yes to do it.\n");
+    }
+    drop(vault);
+    change_set(remote, SetChange::Replace { keys, yes: true }, out)
+}
+
+/// `compact`, `enroll`, `revoke`, `rekey --yes`: a compaction (§9), with
+/// the set changed per `change` (§9.1, §9.3), reported with the recorded
+/// keys by fingerprint — what the other devices compare in `info`.
 fn change_set(
     remote: Option<&str>,
     change: SetChange,
@@ -511,12 +715,17 @@ fn change_set(
             .collect()
     };
     let text = match (&change, outcome) {
+        (_, Compaction::Planned(plan)) => plan_text(&label, &plan, &own),
         (change, Compaction::NothingToDo { recipients }) => {
             let why = match change {
-                SetChange::Enroll(key) => format!("{key} is already a recipient of {label}"),
-                SetChange::Revoke { key, .. } => format!("{key} is not a recipient of {label}"),
-                SetChange::Upgrade { .. } => {
-                    format!("{label} already records {} recipients", recipients.len())
+                SetChange::Enroll(key) => {
+                    format!("{} is already a recipient of {label}", key.fingerprint())
+                }
+                SetChange::Revoke { key, .. } => {
+                    format!("{} is not a recipient of {label}", shown(key))
+                }
+                SetChange::Replace { .. } => {
+                    format!("{label} already has exactly these keys at this version")
                 }
                 SetChange::Keep { .. } => unreachable!("Keep always compacts"),
             };
@@ -528,15 +737,20 @@ fn change_set(
         }
         (change, Compaction::Done(report)) => {
             let what = match change {
-                SetChange::Enroll(key) => format!("enrolled {key} in {label}"),
+                SetChange::Enroll(key) => format!("enrolled {} in {label}", key.fingerprint()),
                 SetChange::Revoke { key, .. } => format!(
-                    "revoked {key} from {label}\n\
+                    "revoked {} from {label}\n\
                      (not erasure: earlier generations the host may retain stay readable by it, \
-                     and it keeps whatever it already fetched)"
+                     and it keeps whatever it already fetched)",
+                    shown(key)
                 ),
-                SetChange::Upgrade { .. } => {
-                    format!("upgraded {label}: its manifest now records its recipients")
-                }
+                SetChange::Replace { .. } if report.format != report.previous_format => format!(
+                    "rekeyed {label}: now {}\n\
+                     (generations written before this stay {}, and the host may keep them)",
+                    version_label(report.format),
+                    version_label(report.previous_format)
+                ),
+                SetChange::Replace { .. } => format!("rekeyed {label}"),
                 SetChange::Keep { .. } => match &report.repaired {
                     Some(m) => format!(
                         "compacted and repaired {label}: {m}, so every file is now re-encrypted to the declared set"
@@ -702,7 +916,7 @@ mod tests {
             &["info", "--yes"][..],
             &["compact", "--yes"],
             &["enroll", "age1x", "--yes"],
-            &["upgrade", "--repair"],
+            &["rekey", "--repair"],
             &["revoke", "age1x", "--repair"],
             &["forget", "--repair"],
         ] {
@@ -746,18 +960,20 @@ mod tests {
                 remote: Some("origin".into())
             }))
         );
+        // `upgrade` is a stub whatever it is given: it says to use rekey.
+        for a in [&["upgrade"][..], &["upgrade", "--yes", "sealed::/v"]] {
+            assert_eq!(
+                parse_args(&args(a)).map(Result::ok),
+                Some(Some(Command::Upgrade))
+            );
+        }
+        assert!(CliError::UpgradeRemoved.to_string().contains("rekey"));
+        // rekey: any number of key sources, `-` included, and --yes anywhere.
         assert_eq!(
-            parse_args(&args(&["upgrade"])).map(Result::ok),
-            Some(Some(Command::Upgrade {
-                yes: false,
-                remote: None
-            }))
-        );
-        assert_eq!(
-            parse_args(&args(&["upgrade", "--yes", "sealed::/v"])).map(Result::ok),
-            Some(Some(Command::Upgrade {
+            parse_args(&args(&["rekey", "keys.txt", "-", "--yes", "origin"])).map(Result::ok),
+            Some(Some(Command::Rekey {
+                args: vec!["keys.txt".into(), "-".into(), "origin".into()],
                 yes: true,
-                remote: Some("sealed::/v".into())
             }))
         );
         // The key is required, and only one remote fits.
@@ -782,7 +998,7 @@ mod tests {
             Err(CliError::BadRecipient { .. })
         ));
         // Help names every verb.
-        for verb in ["enroll", "revoke", "upgrade", "compact", "forget", "info"] {
+        for verb in ["enroll", "revoke", "rekey", "compact", "forget", "info"] {
             assert!(
                 USAGE.contains(&format!("git-remote-sealed {verb}")),
                 "{verb}"
