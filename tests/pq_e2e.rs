@@ -791,3 +791,20 @@ fn rekey_stops_when_the_vault_changed_since_its_plan() {
     );
     assert!(matches!(got, Ok(Compaction::Done(_))), "{got:?}");
 }
+
+#[test]
+fn a_secret_key_given_as_a_key_is_never_printed() {
+    // Giving the identity file where a public key belongs is an easy
+    // mix-up; no part of the secret may reach the terminal.
+    let mx = Migrated::new("pq-secret-arg");
+    for args in [
+        vec!["enroll", mx.id_a.to_str().expect("utf8"), "origin"],
+        vec!["rekey", mx.id_a.to_str().expect("utf8"), "origin"],
+    ] {
+        let out = cli(&mx.src_a.dir, &mx.id_a, &args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr_of(&out);
+        assert!(err.contains("a secret key (not shown)"), "{args:?}: {err}");
+        assert!(!err.contains("AGE-SECRET-KEY"), "{args:?}: {err}");
+    }
+}

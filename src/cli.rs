@@ -701,6 +701,14 @@ fn is_key_source(arg: &str) -> bool {
 }
 
 fn parse_recipient(token: &str) -> Result<Recipient, CliError> {
+    // An identity file given where a key belongs is an easy mix-up: no
+    // part of a secret key goes to the terminal (or a log).
+    if token.to_ascii_uppercase().starts_with("AGE-SECRET-KEY") {
+        return Err(CliError::BadRecipient {
+            token: "a secret key (not shown)".into(),
+            detail: "this is the SECRET half of a key, the line that stays on its device".into(),
+        });
+    }
     Recipient::from_str(token).map_err(|detail| CliError::BadRecipient {
         token: shorten(token),
         detail,
