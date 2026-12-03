@@ -878,3 +878,56 @@ fn a_version_2_vault_never_carries_a_post_quantum_stanza() {
     assert!(err.contains("invalid vault"), "{err}");
     assert!(err.contains("needs another version"), "{err}");
 }
+
+#[test]
+fn a_version_3_vault_opens_its_bundles_with_post_quantum_identities_only() {
+    // §5: a version 3 vault is read with post-quantum identities only, "for
+    // bundles alike". A bundle encrypted to a classic key the device holds
+    // is never opened, even inside a valid version 3 manifest.
+    let scratch = scratch("pq-bundle-kind");
+    let (classic, pq) = (Identity::generate_x25519(), Identity::generate_pq());
+    let id = identities_file(&scratch, "a.txt", &[&classic, &pq]);
+    let src = SourceRepo::init(scratch.join("src"), "sha1");
+    let c1 = src.commit_file("note.md", "one\n", "first");
+    let bundle = src.bundle(&scratch.join("b1.bundle"), &["HEAD", "--all"]);
+    let build = |name: &str, bundle_key: &Recipient| {
+        let remote = VaultRemote::init(scratch.join(name));
+        let mut files = Vec::new();
+        add_hint_version(&mut files, 3);
+        let rec = add_bundle(&mut files, bundle_key, 1, true, &bundle, None);
+        let m = Manifest {
+            format: 3,
+            object_format: ObjectFormat::Sha1,
+            vault_id: "3b".repeat(16),
+            counter: 1,
+            seqfloor: 1,
+            recipients: [pq.to_public().to_string()].into_iter().collect(),
+            bundles: [(1, rec)].into_iter().collect(),
+            head: Some("refs/heads/main".into()),
+            refs: [("refs/heads/main".to_owned(), c1.clone())]
+                .into_iter()
+                .collect(),
+        };
+        add_manifest(&mut files, &pq.to_public(), &m);
+        remote.commit(&files, "main");
+        remote
+    };
+    let clone = |remote: &VaultRemote, name: &str| {
+        sealed_git(
+            &scratch,
+            &["clone", "-q", &remote.sealed_url(), name],
+            &id,
+            &[],
+        )
+    };
+    let good = build("good.git", &pq.to_public());
+    assert_ok(&clone(&good, "good"), "the post-quantum bundle reads");
+    let bad = build("bad.git", &classic.to_public());
+    let out = clone(&bad, "bad");
+    assert!(!out.status.success(), "the classic bundle is never opened");
+    assert!(
+        stderr_of(&out).contains("decryption failed"),
+        "{}",
+        stderr_of(&out)
+    );
+}
