@@ -712,3 +712,82 @@ fn a_device_pinned_at_version_2_without_a_post_quantum_key_is_told_what_to_do() 
     assert!(err.contains("this vault is version 3"), "{err}");
     assert!(err.contains("git-remote-sealed keygen"), "{err}");
 }
+
+#[test]
+fn rekey_stops_when_the_vault_changed_since_its_plan() {
+    // §9.3: a smaller set needs a confirmation that names both counts, so
+    // the write must be the change the plan showed. Another device enrolls
+    // C after A's plan was made: confirming that plan must not drop C.
+    use sealed::compact::{self, Compaction, SetChange};
+    use sealed::writer::{WriteError, WriterConfig};
+    let mx = Migrated::new("pq-stale-plan");
+    let git_dir = mx.src_a.dir.join(".git");
+    let url = mx.remote.url();
+    let identities = vec![mx.a_classic.clone(), mx.a_pq.clone()];
+    let cfg = WriterConfig {
+        own_recipients: identities.iter().map(Identity::to_public).collect(),
+        chunk_bytes: 1 << 20,
+    };
+    // The plan: keep A and B, add D.
+    let keys = vec![mx.b_pq.to_public(), Identity::generate_pq().to_public()];
+    let plan_now = || {
+        let vault = sealed::vaultrepo::VaultRepo::open(&git_dir, &url).expect("open");
+        match compact::compact(
+            &vault,
+            &git_dir,
+            &identities,
+            &cfg,
+            &SetChange::Replace {
+                keys: keys.clone(),
+                confirmed: None,
+            },
+        )
+        .expect("plan")
+        {
+            Compaction::Planned(p) => p,
+            other => panic!("expected a plan, got {other:?}"),
+        }
+    };
+    let shown = plan_now();
+
+    let c = Identity::generate_pq().to_public().to_string();
+    assert_ok(
+        &cli(&mx.clone_b, &mx.id_b, &["enroll", &c, "origin"]),
+        "B enrolls C",
+    );
+    let tip = mx.remote.tip("main");
+    let vault = sealed::vaultrepo::VaultRepo::open(&git_dir, &url).expect("open");
+    let got = compact::compact(
+        &vault,
+        &git_dir,
+        &identities,
+        &cfg,
+        &SetChange::Replace {
+            keys: keys.clone(),
+            confirmed: Some(shown),
+        },
+    );
+    assert!(
+        matches!(got, Err(WriteError::VaultChangedSincePlan)),
+        "{got:?}"
+    );
+    assert_eq!(mx.remote.tip("main"), tip, "nothing written");
+    assert!(mx.manifest().recipients.contains(&c), "C is still there");
+    drop(vault);
+
+    // A fresh plan names C as removed, and confirming it works.
+    let fresh = plan_now();
+    assert!(fresh.old.contains(&c) && !fresh.new.contains(&c));
+    let vault = sealed::vaultrepo::VaultRepo::open(&git_dir, &url).expect("open");
+    let got = compact::compact(
+        &vault,
+        &git_dir,
+        &identities,
+        &cfg,
+        &SetChange::Replace {
+            keys,
+            confirmed: Some(fresh),
+        },
+    );
+    assert!(matches!(got, Ok(Compaction::Done(_))), "{got:?}");
+}
