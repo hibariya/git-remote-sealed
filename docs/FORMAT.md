@@ -337,12 +337,17 @@ the other: [5c]
 - Readers MUST apply these rules before the declared-vs-actual check.
   Every line of a valid version 3 manifest is of a recognized type, so
   for version 3 that check always applies.
-- A reader whose pin records version 3 (§7.4) MUST check the
-  manifest ciphertext's header against the version 3 stanza rule
-  **before** decrypting it, and MUST offer only identities of a type
-  valid for version 3 to decryption, for the manifest and for bundles
-  alike. Before a pin exists, the rules apply once the
+- Before decrypting, a reader knows the vault only through the URL's
+  binding (§7.4). When that binding names a vault whose pin records
+  version 3, the reader MUST check the manifest ciphertext's header
+  against the version 3 stanza rule **before** decrypting it, and MUST
+  offer only identities of a type valid for version 3 to decryption,
+  for the manifest and for bundles alike. When the URL is not bound
+  yet, or the pin records version 2, the rules apply once the
   decrypted manifest declares its version. [5e]
+- A manifest that breaks these rules is INVALID like any other, so it
+  never advances the pin. (Otherwise a forged `format 3` label could
+  raise a version 2 device's pin and lock it out of its real vault.)
 - No set mixes types of different versions. age itself refuses to
   encrypt one file to post-quantum and other recipients, and such a
   set would be only as strong as its weakest member.
@@ -356,8 +361,12 @@ too long to compare by eye. An implementation that shows a shortened
 recipient for people to compare across devices MUST show its
 **fingerprint**: the first 16 characters of the lowercase RFC 4648
 base32 encoding (no padding) of SHA-256 over the recipient string's
-ASCII bytes, in four groups of four joined by `-` (for example
-`k7qm-3xd2-p6ra-ve4n`). One definition for every implementation means
+ASCII bytes, in four groups of four joined by `-`. Test vectors: the
+recipient `age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa`
+has the fingerprint `4zu2-5bpd-dbli-e2kh`; the post-quantum test
+recipient of the age crate 0.13.0 (`TEST_RECIPIENT` in
+`src/native/pq.rs`, beginning `age1pq1x34nzsvr0rxjs`) has
+`uci5-27qo-5hlc-w5ix`. One definition for every implementation means
 a fingerprint shown on one device names the same key on another. 16
 characters are 80 bits; a shorter form is within reach of an attacker
 who generates keys until one matches. [5f]
@@ -1090,8 +1099,8 @@ Background: [design notes for §9](DESIGN-NOTES.md#section-9).
 
 ## Appendix A. Disaster recovery with stock tools
 
-A version 3 vault needs `age` 1.3.0 or later (the first release with
-post-quantum keys) and the vault's post-quantum identity
+A version 3 vault needs `age` 1.3.0 or later (released 2025-12-27, the
+first with post-quantum keys) and the vault's post-quantum identity
 (`AGE-SECRET-KEY-PQ-1…`) as `key.txt`; the commands are the same.
 
 Given the vault files and an identity `key.txt`: start from the `-full`
