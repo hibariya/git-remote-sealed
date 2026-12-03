@@ -136,6 +136,40 @@ fn blob_line(remote: &VaultRemote, name: &str, bytes: &[u8]) -> String {
 // ===================== 1. Appendix A, literally =====================
 
 #[test]
+#[ignore = "needs age 1.3.0 or later on PATH (CI's age is older); run with --ignored"]
+fn appendix_a_recovers_a_version_3_vault_with_stock_tools() {
+    // Appendix A: "A version 3 vault needs `age` 1.3.0 or later ... the
+    // commands are the same." A post-quantum vault, pushed to twice and
+    // compacted, restored with sh, git and age and the post-quantum key.
+    let lab = Lab::post_quantum("c-appendix-pq");
+    let src = lab.source("src");
+    src.commit_file("note.md", "one\n", "first");
+    lab.push_ok(&src.dir, &["main"]);
+    src.commit_file("note.md", "two\n", "second");
+    lab.push_ok(&src.dir, &["main"]);
+    lab.compact_ok(&src.dir);
+    let c3 = src.commit_file("note.md", "three\n", "third");
+    lab.push_ok(&src.dir, &["main"]);
+    assert_eq!(lab.manifest().format, 3);
+
+    let files = vault_files_dir(&lab, "files");
+    let script = run_appendix_a(&files);
+    assert!(
+        script.contains("age -d -i key.txt 3-full.bundle.age"),
+        "{script}"
+    );
+    let recovered = files.join("recovered.git");
+    assert_eq!(rev(&recovered, "refs/heads/main"), c3);
+    git(&recovered, &["fsck", "--strict"]);
+    let restored = files.join("restored");
+    assert_eq!(rev(&restored, "HEAD"), c3);
+    assert_eq!(
+        fs::read_to_string(restored.join("note.md")).expect("read"),
+        "three\n"
+    );
+}
+
+#[test]
 fn appendix_a_recovers_a_chunked_compacted_vault_with_stock_tools() {
     // §1 goal 1 / Appendix A: a Rust-written vault — chunked past ten parts
     // (cross-decade suffixes), compacted, then pushed to again — restored
