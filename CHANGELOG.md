@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0 (unreleased) — post-quantum vaults
+
+Vaults can now use post-quantum keys (age's ML-KEM-768 + X25519). A
+vault with them is format version 3. Someone who keeps a copy of your
+vault today cannot read it later with a quantum computer.
+See [the decision record](docs/adr/2026-12-03-age-native-post-quantum.md).
+
+- `keygen` makes a post-quantum key. A new vault starts post-quantum
+  when your identity file has one, and warns when it does not.
+- `rekey` replaces the whole key list. Post-quantum keys move the vault
+  to version 3. It shows the plan first; `--yes` does it. The steps are
+  in the README, "Moving a vault to post-quantum keys".
+- Keys are shown by a short fingerprint (`uci5-27qo-5hlc-w5ix`), and
+  commands take keys from a file or stdin. `revoke` takes a fingerprint.
+- Once every vault of a repository is version 3, `info` reminds you to
+  delete the classic key.
+
+Breaking:
+
+- 0.3.x cannot read a version 3 vault. Update every device before you
+  run `rekey`. 0.3.x and 0.4.0 can still share a version 2 vault.
+- `upgrade` is gone; `rekey` records the keys of a 0.2.x vault instead.
+  See [the decision record](docs/adr/2026-12-03-drop-upgrade.md).
+- `sealed.recipients` and `sealed.allow-recipient-shrink` are no longer
+  read. A value left behind prints a note.
+- A vault never goes back to version 2. A classic-only vault is a new
+  vault.
+
 ## 0.3.3 — old copies of the vault no longer pile up on disk
 
 The local copy of the vault (`.git/sealed/urls/*/mirror.git`) no longer
