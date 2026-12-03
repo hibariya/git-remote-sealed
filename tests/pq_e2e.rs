@@ -586,3 +586,28 @@ fn info_shows_the_version_and_reminds_to_drop_the_classic_key() {
         stderr_of(&out)
     );
 }
+
+#[test]
+fn rekey_refuses_a_key_file_with_no_key() {
+    // `keygen > dev.pub` that failed leaves an empty file. Read as "no
+    // keys", it would drop that device from the list without a word.
+    let mx = Migrated::new("pq-empty-key");
+    let tip = mx.remote.tip("main");
+    for (name, text) in [("empty.pub", ""), ("comments.pub", "# only a comment\n\n")] {
+        let path = mx.scratch.join(name);
+        std::fs::write(&path, text).expect("write");
+        let out = cli(
+            &mx.src_a.dir,
+            &mx.id_a,
+            &["rekey", "--yes", path.to_str().expect("utf8"), "origin"],
+        );
+        assert!(!out.status.success(), "{name}");
+        assert!(
+            stderr_of(&out).contains("holds no key"),
+            "{name}: {}",
+            stderr_of(&out)
+        );
+    }
+    assert_eq!(mx.remote.tip("main"), tip, "nothing written");
+    assert_eq!(mx.manifest().recipients.len(), 2);
+}

@@ -655,11 +655,22 @@ fn keys_of(arg: &str) -> Result<Vec<Recipient>, CliError> {
     } else {
         return parse_recipient(arg).map(|r| vec![r]);
     };
-    text.lines()
+    let keys: Vec<Recipient> = text
+        .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(parse_recipient)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    // A file named on purpose holds a key. An empty one is most often
+    // `keygen > dev.pub` that failed: reading it as "no keys" would drop
+    // that device from a `rekey` without a word.
+    if keys.is_empty() {
+        let name = if arg == "-" { "stdin" } else { arg };
+        return Err(CliError::Usage(format!(
+            "{name} holds no key; nothing written (was it made by a `keygen` that failed?)"
+        )));
+    }
+    Ok(keys)
 }
 
 /// `enroll` and `revoke` take one key, given any way `keys_of` reads.
