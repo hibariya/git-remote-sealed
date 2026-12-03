@@ -29,6 +29,7 @@ struct Migrated {
     scratch: PathBuf,
     remote: VaultRemote,
     a_classic: Identity,
+    b_classic: Identity,
     a_pq: Identity,
     b_pq: Identity,
     id_a: PathBuf,
@@ -83,6 +84,7 @@ impl Migrated {
             scratch,
             remote,
             a_classic,
+            b_classic,
             a_pq,
             b_pq,
             id_a,
@@ -418,6 +420,51 @@ fn a_device_pinned_at_version_3_refuses_a_classic_forgery_before_decrypting() {
         assert!(!err.contains("format regressed"), "{err}");
         assert_eq!(mx.pinned_a(), pinned, "the pin did not move");
     }
+}
+
+#[test]
+fn a_device_still_pinned_at_version_2_is_the_documented_limit() {
+    // §10: B has not fetched since the move, so its pin says version 2.
+    // B's classic key leaked and broke. The forger serves a version 2
+    // generation to it with a counter above the real one: B accepts it (the
+    // limit), and then refuses the real version 3 vault as a rollback until
+    // its pin is discarded.
+    let mx = Migrated::new("pq-forge-pinned-2");
+    let fetch_b = || sealed_git(&mx.clone_b, &["fetch", "-q", "origin"], &mx.id_b, &[]);
+    // A pushes on; B has not seen it, so the forgery (which carries the
+    // same refs) is what brings B the new objects, and B records it.
+    mx.src_a.commit_file("note.md", "two\n", "second");
+    let push = sealed_git(
+        &mx.src_a.dir,
+        &["push", "-q", "origin", "main"],
+        &mx.id_a,
+        &[],
+    );
+    assert_ok(&push, "a pushes at version 3");
+    let real_tip = mx.remote.tip("main");
+    let leaked = mx.b_classic.to_public();
+    mx.forge(2, std::slice::from_ref(&leaked), &[leaked.to_string()]);
+    let pinned = || {
+        stdout_of(&cli(&mx.clone_b, &mx.id_b, &["info", "origin"]))
+            .lines()
+            .find(|l| l.starts_with("pinned:"))
+            .expect("a pin")
+            .to_owned()
+    };
+    assert!(pinned().contains("format 2"), "{}", pinned());
+    assert_ok(&fetch_b(), "the limit: b accepts the forgery");
+    let fooled = pinned();
+    assert!(fooled.contains("format 2"), "{fooled}");
+
+    mx.remote.set_branch("main", &real_tip);
+    let out = fetch_b();
+    assert!(
+        !out.status.success(),
+        "the real vault is now a rollback to b"
+    );
+    let err = stderr_of(&out);
+    assert!(err.contains("rolled back"), "{err}");
+    assert_eq!(pinned(), fooled, "the pin stays where the forgery put it");
 }
 
 #[test]
