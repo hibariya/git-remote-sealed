@@ -23,6 +23,19 @@ module protocol {
   const SET_CHANGE_BY_PUSH: bool   // §9.1: enroll/revoke by a plain push, not a compaction
   const PUSH_RECORDS_BASE: bool    // §7.4/7e: a push records the base's bindings unapplied
 
+  // Format version 3 (post-quantum vaults, FORMAT.md §5, §9.3, §10):
+  //   "off"                  keygen / rekey / repair / leak / forge are disabled
+  //   "on"                   all of them, every version rule in force
+  // and the negative controls, each with ONE layer of the version rules removed:
+  //   "noStanzaRule"         the first proposal: a vault "looks post-quantum" when a
+  //                          `recipient` line is post-quantum; no stanza check, no
+  //                          pre-decrypt check, unlisted (Other) lines allowed
+  //   "repairThroughVersion" a repair reads through a version-rule violation
+  //   "noPinnedCheck"        no pre-decrypt stanza check, every identity offered
+  //   "noFormatCheck"        no §7.4 format check
+  //   "noPinnedOrFormat"     neither of the two above
+  const PQ_MODE: str
+
   // ---------------------------------------------------------------------
   // Types
   // ---------------------------------------------------------------------
@@ -39,31 +52,42 @@ module protocol {
   // One `bundle` line of a manifest (chunking and names abstracted away).
   type BundleLine = { digest: Digest, full: bool }
 
-  type GenKind = Init | Push | Compaction
+  type GenKind = Init | Push | Compaction | Forged
+
+  // §5 recipient types. Other is any unlisted type (a plugin): only the forger uses
+  // it, as a `recipient` line no reader can classify.
+  type KeyKind = Classic | PQ | Other
+
+  // One age key pair, named by who holds the identity and its type.
+  type Key = { holder: str, kind: KeyKind }
 
   // A manifest generation, plus the vault commit that carries it.
   type Gen = {
     vault: VaultId,
+    format: int,                // the `format` line: 2 or 3
     counter: int,
     seqfloor: int,
     bundles: Seq -> BundleLine,
     refs: RefName -> Commit,
-    recipients: Set[DeviceId],  // the `recipient` lines: whom every file is encrypted to
+    recipients: Set[Key],       // the `recipient` lines: whom every file is DECLARED encrypted to
+    stanzas: Set[Key],          // whom the manifest ciphertext really is encrypted to (its header)
     kind: GenKind,
     base: GenId,                // the tip this write was built on (push parent / CAS `T`)
     lineage: Set[GenId],        // ghost: every generation this one builds on, transitively
+    forged: bool,               // ghost: written by the forger, not by a device
   }
 
   // What the host knows about one bundle ciphertext: what it decrypts to.
   type BundleInfo = {
     contents: Set[Commit],      // objects the bundle carries
     prereqs: Set[Commit],       // commits it requires to already exist
-    recipients: Set[DeviceId],  // the set it was encrypted to
+    recipients: Set[Key],       // the set it was encrypted to
   }
 
   // §7.4: a device's memory of one vault.
   type Pin = {
     vault: VaultId,
+    format: int,                // monotone: the version of the last accepted generation
     counter: int,
     digest: GenId,              // the twin-check witness
     seqfloor: int,
@@ -97,6 +121,7 @@ module protocol {
     bindings: Url -> VaultId,    // §7.4: URL -> vault first pinned through it
     pins: PinKey -> Pin,
     op: Op,
+    keys: Set[KeyKind],          // the identities in its `sealed.identity` file
   }
 
   type Reason =
@@ -104,6 +129,9 @@ module protocol {
     | SeqfloorRegression | SequenceRebound | AllocationCollision
     | FetchFirst | NonFastForward | MissingObject | CorruptBundle
     | CannotDecryptBundle | NothingToDo | EmptyVault | EmptySet
+    | FormatRegression           // §7.4 format check
+    | VersionViolation           // §5 version rules (never repairable)
+    | RecipientMismatch          // §5 declared-vs-actual (repairable)
 
   type Verdict = Acked | Rejected | Indeterminate
 
@@ -116,6 +144,9 @@ module protocol {
     | Outcome({ dev: DeviceId, gen: GenId, verdict: Verdict, landed: bool })
     | Forgot({ dev: DeviceId, url: Url })
     | Rewound({ tip: GenId })
+    | KeysChanged({ dev: DeviceId })
+    | Leaked({ dev: DeviceId })
+    | ForgedTip({ tip: GenId })
 
   // Ghost: one bundle allocation by a device, and what really happened to it.
   type UploadFate = InFlight | Landed | NotLanded
@@ -158,18 +189,24 @@ module protocol {
     memoryLog: DeviceId -> Set[(VaultId, Seq, Digest)], // every CONFIRMED binding ever held
     rolledBack: bool,                               // a device accepted an older generation
     call: PinCall,                                  // this step, as the pin layer sees it
+    // Every acceptance of a forged generation: who, the version its pin recorded
+    // before (0 = no pin), and whether it held a classic identity then.
+    forgedAccepts: Set[{ dev: DeviceId, pinFormat: int, classic: bool }],
   }
 
   // The result of §6 steps 1-4 (reader::inspect).
   type Inspection =
     | IEmpty
     | IRefused(Reason)
-    | IVault({ genId: GenId, gen: Gen, prev: Option[Pin], nextPin: Pin })
+    | IVault({ genId: GenId, gen: Gen, prev: Option[Pin], nextPin: Pin, offered: Set[Key] })
 
   type ApplyResult = ApplyOk(Set[Commit]) | ApplyFail(Reason)
 
-  // What a compaction does to the recipient set (compact::SetChange, minus repair/upgrade).
+  // What a compaction does to the recipient set (compact::SetChange, minus upgrade).
+  // Replace is §9.3 (`rekey`): the whole set, the named devices' keys of one kind.
+  // Repair is §5's repair: read through a declared-vs-actual mismatch, keep the set.
   type SetChange = Keep | Enroll(DeviceId) | Revoke(DeviceId)
+                 | Replace({ devs: Set[DeviceId], kind: KeyKind }) | Repair
 
   type Objects = {
     parents: Commit -> Set[Commit],
@@ -180,6 +217,10 @@ module protocol {
   type Host = {
     gens: GenId -> Gen,   // every vault commit it ever received, landed or not
     tip: GenId,           // the vault branch; 0 = empty
+    // The forger's knowledge, kept here to keep the state at five variables: the
+    // classic keys whose recipient leaked and whose X25519 was broken (§10). It can
+    // encrypt to them and open what is encrypted to them. Post-quantum keys never leak.
+    leaked: Set[Key],
   }
 
   // ---------------------------------------------------------------------
@@ -215,6 +256,51 @@ module protocol {
   pure def pendingOf(p: Option[Pin]): Seq -> Digest =
     match p { | Some(x) => x.pending | None => Map() }
 
+  pure def formatOf(p: Option[Pin]): int =
+    match p { | Some(x) => x.format | None => 0 }
+
+  // ---------------------------------------------------------------------
+  // Functional layer: keys and versions (§5)
+  // ---------------------------------------------------------------------
+
+  // The forger's own keys: a post-quantum one, and one of an unlisted type.
+  pure val ATTACKER = "X"
+  pure val ATTACKER_PQ: Key = { holder: ATTACKER, kind: PQ }
+  pure val ATTACKER_OTHER: Key = { holder: ATTACKER, kind: Other }
+
+  pure def keysOf(dev: DeviceId, kinds: Set[KeyKind]): Set[Key] = kinds.map(k => { holder: dev, kind: k })
+
+  // §5 type table: the version a recipient kind is valid for (Other: unlisted).
+  pure def versionOfKind(k: KeyKind): int = if (k == PQ) 3 else 2
+
+  pure def countKind(ks: Set[Key], k: KeyKind): int = ks.filter(x => x.kind == k).size()
+
+  // §5: the version rules on a decrypted manifest and its ciphertext's header.
+  pure def versionOk(g: Gen, mode: str): bool =
+    if (mode == "noStanzaRule")
+      // The first proposal: a vault is post-quantum when a line says so.
+      if (g.format == 3) g.recipients.exists(k => k.kind == PQ)
+      else g.recipients.forall(k => k.kind != PQ)
+    else if (g.format == 3) and {
+      g.recipients != Set(),                         // never pre-recipient
+      g.recipients.forall(k => k.kind == PQ),        // only listed version-3 types
+      g.stanzas.forall(k => k.kind == PQ),           // every stanza post-quantum
+    }
+    else if (g.format == 2) g.recipients.forall(k => k.kind != PQ)
+    else false
+
+  // §5 declared-vs-actual: stanzas counted by type equal what the lines call for;
+  // does not apply when a line is of a type the reader cannot classify.
+  pure def declaredMatches(g: Gen): bool =
+    g.recipients.exists(k => k.kind == Other) or
+    Set(Classic, PQ, Other).forall(k => countKind(g.stanzas, k) == countKind(g.recipients, k))
+
+  // §5: a reader pinned at version 3 offers only version-3 identities.
+  pure def offeredKeys(dev: DeviceId, held: Set[KeyKind], pinnedFormat: int, mode: str): Set[Key] = {
+    val pinnedCheck = not(Set("noPinnedCheck", "noPinnedOrFormat", "noStanzaRule").contains(mode))
+    if (pinnedCheck and pinnedFormat == 3) keysOf(dev, held.filter(k => k == PQ)) else keysOf(dev, held)
+  }
+
   // ---------------------------------------------------------------------
   // Functional layer: the pin (pinstore.rs)
   // ---------------------------------------------------------------------
@@ -249,6 +335,8 @@ module protocol {
         if (p.vault != g.vault) Some(VaultMismatch)
         else if (g.counter < p.counter) Some(Rollback)
         else if (g.counter == p.counter and gid != p.digest) Some(Twin)
+        else if (g.format < p.format and not(Set("noFormatCheck", "noPinnedOrFormat").contains(PQ_MODE)))
+          Some(FormatRegression)
         else if (g.seqfloor < p.seqfloor) Some(SeqfloorRegression)
         else if (g.bundles.keys().exists(s => p.confirmed.has(s) and p.confirmed.get(s) != g.bundles.get(s).digest))
           Some(SequenceRebound)
@@ -268,6 +356,7 @@ module protocol {
   // callers persist it only after applying (reader::apply) — §7.4 "accepted and applied".
   pure def advance(prev: Option[Pin], g: Gen, gid: GenId): Pin = {
     vault: g.vault,
+    format: g.format,
     counter: g.counter,
     digest: gid,
     seqfloor: match prev { | Some(p) => if (p.seqfloor > g.seqfloor) p.seqfloor else g.seqfloor | None => g.seqfloor },
@@ -288,6 +377,7 @@ module protocol {
   pure def advancedPin(bound: Pin, g: Gen, gid: GenId): Pin = {
     ...bound,
     vault: g.vault,
+    format: g.format,
     counter: g.counter,
     digest: gid,
     seqfloor: if (bound.seqfloor > g.seqfloor) bound.seqfloor else g.seqfloor,
@@ -304,19 +394,31 @@ module protocol {
   // Functional layer: reading (reader.rs)
   // ---------------------------------------------------------------------
 
-  // §6 steps 1-4: empty-vault rule, decrypt, URL binding, pin battery.
-  pure def inspect(dev: DeviceId, d: Device, url: Url, h: Host): Inspection = {
+  // §6 steps 1-4: empty-vault rule, the pinned pre-decrypt check (§5), decrypt, URL
+  // binding, pin battery, version rules (§5), declared-vs-actual (§5). A repair reads
+  // through a declared-vs-actual mismatch — and, only in the "repairThroughVersion"
+  // control, through the version rules too.
+  pure def inspect(dev: DeviceId, d: Device, url: Url, h: Host, repair: bool): Inspection = {
     val bound = d.bindings.has(url)
     if (h.tip == 0) { if (bound) IRefused(EmptyWithPin) else IEmpty }
     else {
       val g = h.gens.get(h.tip)
-      if (not(g.recipients.contains(dev))) IRefused(CannotDecrypt)
+      val throughVersion = repair and PQ_MODE == "repairThroughVersion"
+      // §5: before decrypting, the reader knows the vault only through the URL's binding.
+      val knownFormat = if (bound and not(throughVersion)) formatOf(pinFor(d, url, d.bindings.get(url))) else 0
+      val pinnedCheck = not(Set("noPinnedCheck", "noPinnedOrFormat", "noStanzaRule").contains(PQ_MODE))
+      val offered = offeredKeys(dev, d.keys, knownFormat, PQ_MODE)
+      if (pinnedCheck and knownFormat == 3 and not(g.stanzas.forall(k => k.kind == PQ))) IRefused(VersionViolation)
+      else if (g.stanzas.intersect(offered) == Set()) IRefused(CannotDecrypt)
       else if (bound and d.bindings.get(url) != g.vault) IRefused(VaultMismatch)
       else {
         val prev = pinFor(d, url, g.vault)
         match battery(prev, g, h.tip) {
           | Some(r) => IRefused(r)
-          | None => IVault({ genId: h.tip, gen: g, prev: prev, nextPin: advance(prev, g, h.tip) })
+          | None =>
+            if (not(throughVersion) and not(versionOk(g, PQ_MODE))) IRefused(VersionViolation)
+            else if (not(repair) and not(declaredMatches(g))) IRefused(RecipientMismatch)
+            else IVault({ genId: h.tip, gen: g, prev: prev, nextPin: advance(prev, g, h.tip), offered: offered })
         }
       }
     }
@@ -329,23 +431,23 @@ module protocol {
       o.bundles.get(g.bundles.get(s).digest).prereqs.subseteq(below)
     })
 
-  pure def decryptable(o: Objects, g: Gen, ss: Set[Seq], dev: DeviceId): bool =
-    ss.forall(s => o.bundles.get(g.bundles.get(s).digest).recipients.contains(dev))
+  pure def decryptable(o: Objects, g: Gen, ss: Set[Seq], offered: Set[Key]): bool =
+    ss.forall(s => o.bundles.get(g.bundles.get(s).digest).recipients.intersect(offered) != Set())
 
   pure def unpack(o: Objects, g: Gen, ss: Set[Seq], repo: Set[Commit]): Set[Commit] =
     ss.fold(repo, (acc, s) => acc.union(o.bundles.get(g.bundles.get(s).digest).contents))
 
   // §6 steps 5-6 (reader::apply): skip bundles the memory says were applied; when a
   // verify fails or a ref tip is missing, re-apply the skipped ones; still missing is loud.
-  pure def applyGen(o: Objects, g: Gen, remembered: Seq -> Digest, repo: Set[Commit], dev: DeviceId): ApplyResult = {
+  pure def applyGen(o: Objects, g: Gen, remembered: Seq -> Digest, repo: Set[Commit], offered: Set[Key]): ApplyResult = {
     val listed = g.bundles.keys()
     val fresh = listed.filter(s => not(remembered.has(s) and remembered.get(s) == g.bundles.get(s).digest))
     val tips = g.refs.keys().map(r => g.refs.get(r))
     val fast = unpack(o, g, fresh, repo)
     val full = unpack(o, g, listed, repo)
-    if (not(decryptable(o, g, fresh, dev))) ApplyFail(CannotDecryptBundle)
+    if (not(decryptable(o, g, fresh, offered))) ApplyFail(CannotDecryptBundle)
     else if (verifies(o, g, fresh, repo) and tips.subseteq(fast)) ApplyOk(fast)
-    else if (not(decryptable(o, g, listed, dev))) ApplyFail(CannotDecryptBundle)
+    else if (not(decryptable(o, g, listed, offered))) ApplyFail(CannotDecryptBundle)
     else if (not(verifies(o, g, listed, repo))) ApplyFail(CorruptBundle)
     else if (not(tips.subseteq(full))) ApplyFail(MissingObject)
     else ApplyOk(full)
@@ -376,7 +478,7 @@ module protocol {
 
   // §8 step 3: one bundle of the pushed tips, excluding history reachable from any
   // pre-update manifest sha this repository has. Prereqs are the excluded parents.
-  pure def bundleFor(o: Objects, tips: Set[Commit], excludes: Set[Commit], encryptedTo: Set[DeviceId]): BundleInfo = {
+  pure def bundleFor(o: Objects, tips: Set[Commit], excludes: Set[Commit], encryptedTo: Set[Key]): BundleInfo = {
     val excluded = reach(o.history, excludes)
     val contents = reach(o.history, tips).exclude(excluded)
     { contents: contents,
@@ -384,12 +486,36 @@ module protocol {
       recipients: encryptedTo }
   }
 
-  pure def newSet(current: Set[DeviceId], change: SetChange): Option[Set[DeviceId]] =
+  // A set and the version it goes with (§5: a writer writes the lowest version the
+  // set's types allow; a set change other than §9.3 keeps the version).
+  type SetAndVersion = { set: Set[Key], format: int }
+
+  // compact::SetChange applied to the declared set. `held`: which identities each
+  // device has, standing for "the user has that device's public key in hand".
+  // None = nothing to write (already in effect, or not possible).
+  pure def newSet(dev: DeviceId, current: Set[Key], format: int, change: SetChange,
+                  held: DeviceId -> Set[KeyKind]): Option[SetAndVersion] = {
+    val kind = if (format == 3) PQ else Classic   // the vault's own kind (§9.1)
     match change {
-      | Keep => Some(current)
-      | Enroll(e) => if (current.contains(e)) None else Some(current.union(Set(e)))
-      | Revoke(e) => if (current.contains(e)) Some(current.exclude(Set(e))) else None
+      | Keep => Some({ set: current, format: format })
+      | Repair => Some({ set: current, format: format })
+      | Enroll(e) =>
+        if (not(held.get(e).contains(kind)) or current.contains({ holder: e, kind: kind })) None
+        else Some({ set: current.union(Set({ holder: e, kind: kind })), format: format })
+      | Revoke(e) =>
+        if (current.exists(k => k.holder == e)) Some({ set: current.filter(k => k.holder != e), format: format })
+        else None
+      | Replace(r) => {
+        // §9.3: named in full, one kind, never a lower version, the writer's own key
+        // included (the rekey ADR); equal set and version write nothing.
+        val s = r.devs.map(e => { holder: e, kind: r.kind })
+        val v = versionOfKind(r.kind)
+        if (r.kind == Other or not(r.devs.contains(dev)) or r.devs.exists(e => not(held.get(e).contains(r.kind)))
+            or v < format or (s == current and v == format)) None
+        else Some({ set: s, format: v })
+      }
     }
+  }
 
   // ---------------------------------------------------------------------
   // Functional layer: ghost bookkeeping
@@ -406,6 +532,12 @@ module protocol {
       rolledBack: gh.rolledBack or (acceptance and older) }
   }
 
+  // Record an acceptance of a forged generation, with what made it possible.
+  pure def noteForged(gh: Ghost, dev: DeviceId, d: Device, g: Gen, prev: Option[Pin]): Ghost =
+    if (g.forged)
+      { ...gh, forgedAccepts: gh.forgedAccepts.union(Set({ dev: dev, pinFormat: formatOf(prev), classic: d.keys.contains(Classic) })) }
+    else gh
+
   // A device's memory of `vault` is gone (forget, or a withdrawn first contact).
   pure def unlog(gh: Ghost, dev: DeviceId, vault: VaultId): Ghost = {
     ...gh,
@@ -419,13 +551,14 @@ module protocol {
   // ---------------------------------------------------------------------
 
   action init = all {
-    host' = { gens: Map(), tip: 0 },
-    devices' = DEVICES.mapBy(_ => { repo: Set(), bindings: Map(), pins: Map(), op: Idle }),
+    host' = { gens: Map(), tip: 0, leaked: Set() },
+    // Every device starts with a classic identity only, as every vault today does.
+    devices' = DEVICES.mapBy(_ => { repo: Set(), bindings: Map(), pins: Map(), op: Idle, keys: Set(Classic) }),
     objs' = { parents: Map(), history: Map(), bundles: Map() },
     nextId' = 1,
     ghost' = { lastEvent: NoEvent, acked: Set(), allocs: Set(),
                seen: DEVICES.mapBy(_ => Set()), memoryLog: DEVICES.mapBy(_ => Set()),
-               rolledBack: false, call: Begin },
+               rolledBack: false, call: Begin, forgedAccepts: Set() },
   }
 
   // A command that stops with an error: nothing changes but what the user is told.
@@ -496,13 +629,16 @@ module protocol {
     val digest = nextId
     val genId = nextId + 1
     val vault = nextId + 2
-    val gen = { vault: vault, counter: 1, seqfloor: 1,
+    // The rekey ADR: with both kinds held, a new vault starts post-quantum.
+    val own = { holder: dev, kind: if (d.keys.contains(PQ)) PQ else Classic }
+    val format = versionOfKind(own.kind)
+    val gen = { vault: vault, format: format, counter: 1, seqfloor: 1,
                 bundles: Map(1 -> { digest: digest, full: true }), refs: Map(ref -> c),
-                recipients: Set(dev), kind: Init, base: 0, lineage: Set() }
-    val bound = { vault: vault, counter: 1, digest: genId, seqfloor: 1,
+                recipients: Set(own), stanzas: Set(own), kind: Init, base: 0, lineage: Set(), forged: false }
+    val bound = { vault: vault, format: format, counter: 1, digest: genId, seqfloor: 1,
                   confirmed: Map(1 -> digest), pending: Map() }
     send(dev, d, { url: url, genId: genId, gen: gen, alloc: 1, bound: bound, onReject: KeepPin },
-         bundleFor(objs, Set(c), Set(), Set(dev)), digest, 3,
+         bundleFor(objs, Set(c), Set(), Set(own)), digest, 3,
          InitStart({ dev: dev, url: url, digest: digest, written_id: genId, written: gen }))
   }
 
@@ -528,13 +664,15 @@ module protocol {
         | Some(s) => {
           val digest = nextId
           val newId = if (needsBundle) nextId + 1 else nextId
+          // §8: every file, the manifest included, is encrypted to the declared set.
           val gen = { ...g,
                       counter: g.counter + 1,
                       seqfloor: if (needsBundle) s else g.seqfloor,
                       bundles: if (needsBundle) g.bundles.put(s, { digest: digest, full: g.bundles.keys() == Set() })
                                else g.bundles,
                       refs: updatedRefs(g.refs, ref, nv),
-                      kind: Push, base: genId, lineage: g.lineage.union(Set(genId)) }
+                      stanzas: g.recipients,
+                      kind: Push, base: genId, lineage: g.lineage.union(Set(genId)), forged: false }
           val bound = if (needsBundle) { ...base, pending: base.pending.put(s, digest) } else base
           send(dev, d, { url: url, genId: newId, gen: gen, alloc: s, bound: bound,
                          onReject: if (needsBundle) SavePin(base) else KeepPin },
@@ -551,7 +689,7 @@ module protocol {
     val d = devices.get(dev)
     all {
       d.op == Idle,
-      match inspect(dev, d, url, host) {
+      match inspect(dev, d, url, host, false) {
         | IEmpty => match nv {
           | Some(c) => initWrite(dev, d, url, ref, c)
           | None => disabled   // deleting on an empty vault writes nothing
@@ -586,7 +724,8 @@ module protocol {
                         else a) }
         all {
           possible.contains(verdict),
-          host' = { gens: if (arrived) host.gens.put(up.genId, up.gen) else host.gens,
+          host' = { ...host,
+                    gens: if (arrived) host.gens.put(up.genId, up.gen) else host.gens,
                     tip: if (landed) up.genId else host.tip },
           objs' = objs,
           nextId' = nextId,
@@ -616,17 +755,18 @@ module protocol {
     val d = devices.get(dev)
     all {
       d.op == Idle,
-      match inspect(dev, d, url, host) {
+      match inspect(dev, d, url, host, false) {
         | IEmpty => disabled   // an empty vault reads as no refs: nothing changes
         | IRefused(r) => refuse(dev, r, refusedRead(dev, url, r))
-        | IVault(v) => match applyGen(objs, v.gen, confirmedOf(v.prev), d.repo, dev) {
+        | IVault(v) => match applyGen(objs, v.gen, confirmedOf(v.prev), d.repo, v.offered) {
           | ApplyFail(r) => refuse(dev, r, passedRead(dev, url, v.genId, v.gen, false))
           | ApplyOk(repo) => all {
             host' = host,
             devices' = devices.put(dev, withPin({ ...d, repo: repo }, url, v.nextPin)),
             objs' = objs,
             nextId' = nextId,
-            ghost' = { ...logPin(ghost, dev, v.nextPin, true), lastEvent: Accepted({ dev: dev, gen: v.genId }),
+            ghost' = { ...noteForged(logPin(ghost, dev, v.nextPin, true), dev, d, v.gen, v.prev),
+                       lastEvent: Accepted({ dev: dev, gen: v.genId }),
                        call: passedRead(dev, url, v.genId, v.gen, true) },
           }
         }
@@ -640,28 +780,33 @@ module protocol {
   // §9.1: enroll/revoke are compactions whose manifest carries the new set.
   action startCompact(dev: DeviceId, url: Url, change: SetChange): bool = {
     val d = devices.get(dev)
+    val repair = change == Repair
     all {
       d.op == Idle,
-      match inspect(dev, d, url, host) {
+      // The new set changes and repair exist only with format version 3 modelled.
+      PQ_MODE != "off" or match change { | Replace(_) => false | Repair => false | _ => true },
+      match inspect(dev, d, url, host, repair) {
         | IEmpty => disabled   // `compact` on an empty vault: an error, nothing to see
         | IRefused(r) => refuse(dev, r, refusedRead(dev, url, r))
-        | IVault(v) => match newSet(v.gen.recipients, change) {
+        | IVault(v) => match newSet(dev, v.gen.recipients, v.gen.format, change, devices.keys().mapBy(e => devices.get(e).keys)) {
           | None => disabled   // the change is already in effect: nothing written
-          | Some(newRecipients) =>
-            if (newRecipients == Set()) refuse(dev, EmptySet, passedRead(dev, url, v.genId, v.gen, false))
-            else match applyGen(objs, v.gen, confirmedOf(v.prev), d.repo, dev) {
+          | Some(target) =>
+            if (target.set == Set()) refuse(dev, EmptySet, passedRead(dev, url, v.genId, v.gen, false))
+            else match applyGen(objs, v.gen, confirmedOf(v.prev), d.repo, v.offered) {
               | ApplyFail(r) => refuse(dev, r, passedRead(dev, url, v.genId, v.gen, false))
               | ApplyOk(repo) => compactWrite(dev, withPin({ ...d, repo: repo }, url, v.nextPin),
-                                              url, change, newRecipients, v.genId, v.gen, v.nextPin)
+                                              url, change, target, v.genId, v.gen, v.nextPin,
+                                              noteForged(ghost, dev, d, v.gen, v.prev))
             }
         }
       },
     }
   }
 
-  action compactWrite(dev: DeviceId, d: Device, url: Url, change: SetChange, newRecipients: Set[DeviceId],
-                      genId: GenId, g: Gen, pinBase: Pin): bool = {
-    val readGhost = logPin(ghost, dev, pinBase, true)
+  action compactWrite(dev: DeviceId, d: Device, url: Url, change: SetChange, target: SetAndVersion,
+                      genId: GenId, g: Gen, pinBase: Pin, gh: Ghost): bool = {
+    val newRecipients = target.set
+    val readGhost = logPin(gh, dev, pinBase, true)
     val hasRefs = g.refs.keys() != Set()
     val byPush = SET_CHANGE_BY_PUSH and change != Keep
     val seq = if (hasRefs and not(byPush)) allocate(pinBase.confirmed, pinBase.pending, g.seqfloor + 1) else Some(0)
@@ -681,15 +826,17 @@ module protocol {
         val gen = if (byPush)
                     // Negative control: the set changes by a manifest-only push; the
                     // bundles stay encrypted to the old set.
-                    { ...g, counter: g.counter + 1, recipients: newRecipients, kind: Push,
-                      base: genId, lineage: g.lineage.union(Set(genId)) }
+                    { ...g, counter: g.counter + 1, recipients: newRecipients, stanzas: newRecipients,
+                      format: target.format, kind: Push,
+                      base: genId, lineage: g.lineage.union(Set(genId)), forged: false }
                   else
                     { ...g, counter: g.counter + 1,
                       seqfloor: if (s > 0) s else g.seqfloor,
                       bundles: if (s > 0) Map(s -> { digest: digest, full: true }) else Map(),
                       refs: if (s > 0) g.refs else Map(),
-                      recipients: newRecipients, kind: Compaction,
-                      base: genId, lineage: g.lineage.union(Set(genId)) }
+                      recipients: newRecipients, stanzas: newRecipients, format: target.format,
+                      kind: Compaction,
+                      base: genId, lineage: g.lineage.union(Set(genId)), forged: false }
         val bound = if (s > 0) { ...pinBase, pending: pinBase.pending.put(s, digest) } else pinBase
         all {
           host' = host,
@@ -735,6 +882,74 @@ module protocol {
     }
   }
 
+  // `git-remote-sealed keygen`: the device adds a post-quantum identity to its file.
+  action keygen(dev: DeviceId): bool = {
+    val d = devices.get(dev)
+    all {
+      PQ_MODE != "off",
+      not(d.keys.contains(PQ)),
+      host' = host, objs' = objs, nextId' = nextId,
+      devices' = devices.put(dev, { ...d, keys: d.keys.union(Set(PQ)) }),
+      ghost' = { ...ghost, lastEvent: KeysChanged({ dev: dev }), call: Noop },
+    }
+  }
+
+  // The user deletes the classic identity once the device has a post-quantum one (§10).
+  action dropClassic(dev: DeviceId): bool = {
+    val d = devices.get(dev)
+    all {
+      PQ_MODE != "off",
+      d.keys.contains(PQ), d.keys.contains(Classic),
+      host' = host, objs' = objs, nextId' = nextId,
+      devices' = devices.put(dev, { ...d, keys: d.keys.exclude(Set(Classic)) }),
+      ghost' = { ...ghost, lastEvent: KeysChanged({ dev: dev }), call: Noop },
+    }
+  }
+
+  // §10: a classic recipient leaks and its X25519 is broken. Whether the device still
+  // holds the identity does not matter: the key existed, and old files used it.
+  action leak(dev: DeviceId): bool = {
+    val k = { holder: dev, kind: Classic }
+    all {
+      PQ_MODE != "off",
+      not(host.leaked.contains(k)),
+      host' = { ...host, leaked: host.leaked.union(Set(k)) },
+      devices' = devices, objs' = objs, nextId' = nextId,
+      ghost' = { ...ghost, lastEvent: Leaked({ dev: dev }), call: Noop },
+    }
+  }
+
+  // The forger, acting as (or through) a malicious host: a generation built on what it
+  // knows of `t`, encrypted to leaked classic keys `s`, declaring version `f` and any
+  // `recipient` lines `decl` it likes, with a fresh `-full` bundle, published as the tip.
+  // The vault identity and the refs are an over-approximation: a forger who could open
+  // an older generation knows both.
+  action forge(t: GenId, f: int, s: Set[Key], decl: Set[Key]): bool = {
+    val g0 = host.gens.get(t)
+    val digest = nextId
+    val newId = nextId + 1
+    val top = host.gens.values().fold(0, (a, g) => if (g.counter > a) g.counter else a)
+    val seq = g0.seqfloor + 1
+    val gen = { vault: g0.vault, format: f, counter: top + 1, seqfloor: seq,
+                bundles: Map(seq -> { digest: digest, full: true }), refs: g0.refs,
+                recipients: decl, stanzas: s, kind: Forged, base: t,
+                lineage: g0.lineage.union(Set(t)), forged: true }
+    all {
+      PQ_MODE != "off",
+      not(HONEST_HOST),
+      host.gens.has(t),
+      s != Set(),
+      s.subseteq(host.leaked),
+      host' = { ...host, gens: host.gens.put(newId, gen), tip: newId },
+      devices' = devices,
+      objs' = { ...objs, bundles: objs.bundles.put(digest,
+                  { contents: reach(objs.history, g0.refs.keys().map(r => g0.refs.get(r))),
+                    prereqs: Set(), recipients: s }) },
+      nextId' = nextId + 2,
+      ghost' = { ...ghost, lastEvent: ForgedTip({ tip: newId }), call: Noop },
+    }
+  }
+
   // A malicious host rewrites its branch to any vault commit it holds, or empties it.
   // Every other attack in the threat model is a consequence: replay, rollback, fork
   // (serving different tips at different times), whole-vault substitution.
@@ -758,8 +973,15 @@ module protocol {
     nondet parent = Set(None).union(repo.map(c => Some(c))).oneOf()
     nondet nv = Set(None).union(repo.map(c => Some(c))).oneOf()
     nondet other = DEVICES.oneOf()
-    nondet change = Set(Keep, Enroll(other), Revoke(other)).oneOf()
+    nondet devs = DEVICES.powerset().oneOf()
+    nondet kind = Set(Classic, PQ).oneOf()
+    nondet change = Set(Keep, Enroll(other), Revoke(other), Replace({ devs: devs, kind: kind }), Repair).oneOf()
     nondet t = host.gens.keys().union(Set(0)).oneOf()
+    nondet f = Set(2, 3).oneOf()
+    nondet s = host.leaked.powerset().oneOf()
+    nondet decl = Set(s, s.union(Set(ATTACKER_PQ)), s.union(Set(ATTACKER_OTHER)),
+                      s.union(Set({ holder: other, kind: Classic })),
+                      Set(ATTACKER_PQ), Set(ATTACKER_PQ, ATTACKER_OTHER)).oneOf()
     any {
       commit(dev, parent),
       startPush(dev, url, ref, nv, force),
@@ -768,6 +990,10 @@ module protocol {
       startCompact(dev, url, change),
       forget(dev, url),
       rewind(t),
+      keygen(dev),
+      dropClassic(dev),
+      leak(dev),
+      forge(t, f, s, decl),
     }
   }
 
@@ -793,7 +1019,7 @@ module protocol {
   val w_nonFastForward: bool = isRefused(ghost.lastEvent, NonFastForward)
   val w_compacted: bool = isOutcome(ghost.lastEvent, Acked, true) and host.gens.get(host.tip).kind == Compaction
   val w_enrolledReads: bool = match ghost.lastEvent {
-    | Accepted(x) => not(host.gens.values().exists(g => g.kind == Init and g.recipients.contains(x.dev)))
+    | Accepted(x) => not(host.gens.values().exists(g => g.kind == Init and g.recipients.exists(k => k.holder == x.dev)))
     | _ => false }
   val w_zeroRefCompaction: bool = host.tip != 0 and host.gens.get(host.tip).kind == Compaction
                                   and host.gens.get(host.tip).bundles.keys() == Set()
@@ -803,7 +1029,7 @@ module protocol {
                                  g.bundles.keys().exists(s => g.bundles.get(s).full))
   val w_forgot: bool = match ghost.lastEvent { | Forgot(_) => true | _ => false }
   val w_revokedLockedOut: bool = isRefused(ghost.lastEvent, CannotDecrypt) and match ghost.lastEvent {
-    | Refused(x) => host.gens.values().exists(g => g.recipients.contains(x.dev)) | _ => false }
+    | Refused(x) => host.gens.values().exists(g => g.recipients.exists(k => k.holder == x.dev)) | _ => false }
   // Each check of the §7.4 battery fires (malicious host).
   val w_rollbackRefused: bool = isRefused(ghost.lastEvent, Rollback)
   val w_twinRefused: bool = isRefused(ghost.lastEvent, Twin)
@@ -819,6 +1045,27 @@ module protocol {
     | _ => false }
   val w_pendingHeld: bool = DEVICES.exists(d => devices.get(d).pins.keys().exists(k =>
     devices.get(d).pins.get(k).pending.keys().size() > 0 and devices.get(d).op == Idle))
+
+  // Format version 3.
+  val w_keygen: bool = DEVICES.exists(d => devices.get(d).keys.contains(PQ))
+  val w_classicDropped: bool = DEVICES.exists(d => devices.get(d).keys == Set(PQ))
+  val w_v3Init: bool = host.gens.values().exists(g => g.kind == Init and g.format == 3)
+  // §9.3: a genuine compaction moved a version-2 vault to version 3.
+  val w_rekeyed: bool = host.gens.values().exists(g =>
+    not(g.forged) and g.kind == Compaction and g.format == 3 and host.gens.get(g.base).format == 2)
+  val w_v3Accepted: bool = match ghost.lastEvent {
+    | Accepted(x) => host.gens.get(x.gen).format == 3 | _ => false }
+  val w_leaked: bool = host.leaked != Set()
+  val w_forged: bool = match ghost.lastEvent { | ForgedTip(_) => true | _ => false }
+  val w_versionRefused: bool = isRefused(ghost.lastEvent, VersionViolation)
+  val w_formatRegressionRefused: bool = isRefused(ghost.lastEvent, FormatRegression)
+  val w_mismatchRefused: bool = isRefused(ghost.lastEvent, RecipientMismatch)
+  // The documented limit (§10): a device without a version-3 pin that still holds a
+  // classic identity accepts a forgery. Reachable on purpose.
+  val w_forgeryAtLimit: bool = ghost.forgedAccepts != Set()
+  // A repair rewrote a forged generation (allowed only when it breaks no version rule).
+  val w_repairedForgery: bool = host.gens.values().exists(g =>
+    not(g.forged) and g.kind == Compaction and host.gens.get(g.base).forged)
 
   // ---------------------------------------------------------------------
   // Invariants
@@ -851,9 +1098,14 @@ module protocol {
     g.refs.keys().forall(r => objs.history.get(g.refs.get(r)).subseteq(contentsOf(g, g.bundles.keys()))))
 
   // §5: every file of a generation is encrypted to exactly its recipient set.
-  val inv_oneSetPerGeneration: bool = host.gens.values().forall(g =>
-    g.recipients != Set() and
-    g.bundles.keys().forall(s => objs.bundles.get(g.bundles.get(s).digest).recipients == g.recipients))
+  // (A forged generation is the forger's: it declares what it likes, and a device that
+  // accepted one at the documented limit builds on its bundles. §5's reader checks are
+  // what has to stop it; see the version-3 invariants below.)
+  val inv_oneSetPerGeneration: bool = host.gens.values().forall(g => not(tainted(g)) implies and {
+    g.recipients != Set(),
+    g.stanzas == g.recipients,
+    g.bundles.keys().forall(s => objs.bundles.get(g.bundles.get(s).digest).recipients == g.recipients),
+  })
 
   // §5 / §9.1: a push carries its base's set unchanged; only a compaction changes it.
   val inv_setChangesOnlyByCompaction: bool = host.gens.values().forall(g =>
@@ -909,6 +1161,35 @@ module protocol {
     (a.dev == b.dev and a.vault == b.vault and a.seq == b.seq and a.digest != b.digest)
       implies (a.fate == NotLanded or b.fate == NotLanded)))
 
+  // --- format version 3 (FORMAT.md §5, §9.3, §10) ---
+
+  // A forgery is accepted only at the documented limit: by a device that held a
+  // classic identity and whose pin did not record version 3. So a device pinned at
+  // version 3, and a device with no classic identity, never accept one.
+  val inv_forgeryOnlyAtTheLimit: bool =
+    ghost.forgedAccepts.forall(x => x.classic and x.pinFormat != 3)
+
+  // The damage that matters: no device ever writes a version-3 generation encrypted to
+  // the forger's key (which would hand it everything written from then on).
+  val inv_noGenuineV3ToAttacker: bool = host.gens.values().forall(g =>
+    (not(g.forged) and g.format == 3) implies g.recipients.forall(k => k.holder != ATTACKER))
+
+  // A generation the forger wrote, or one built on such a generation. A device that
+  // accepted a forgery at the documented limit then writes what the forger declared,
+  // unlisted types included: that is the limit's consequence, not a separate defect.
+  def tainted(g: Gen): bool = g.forged or g.lineage.exists(x => gen(x).forged)
+
+  // §5: a genuine generation's keys are of one kind, and its version is that kind's.
+  val inv_versionMatchesKinds: bool = host.gens.values().forall(g => not(tainted(g)) implies {
+    val kinds = g.recipients.map(k => k.kind)
+    kinds.size() == 1 and kinds.forall(k => k != Other and g.format == versionOfKind(k))
+  })
+
+  // §7.4: along a device's accepted history of one vault, the version never goes down.
+  val inv_noDowngradeAccepted: bool = DEVICES.forall(d =>
+    ghost.seen.get(d).forall(a => ghost.seen.get(d).forall(b =>
+      (a.vault == b.vault and a.counter < b.counter) implies gen(a.gen).format <= gen(b.gen).format)))
+
   // --- honest host only ---
 
   // §9.4: an acknowledged write is never erased: it stays in the branch's lineage.
@@ -929,6 +1210,7 @@ module protocol {
     inv_repoConnected, inv_confirmedMeansApplied, inv_confirmedWithinSeqfloor, inv_memoryNeverRebound, inv_noTwinPinned,
     inv_noRollbackAccepted, inv_readsNeverBreak, inv_noNumberRebound,
     inv_ackedDurable, inv_viewOnTruth, inv_lineConsistent,
+    inv_forgeryOnlyAtTheLimit, inv_noGenuineV3ToAttacker, inv_versionMatchesKinds, inv_noDowngradeAccepted,
   }
 }
 
@@ -937,7 +1219,7 @@ module protocol_honest {
     DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 4, HONEST_HOST = true,
     INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
   ).*
 }
 
@@ -946,7 +1228,7 @@ module protocol_malicious {
     DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 4, HONEST_HOST = false,
     INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
   ).*
 }
 
@@ -955,6 +1237,25 @@ module protocol_malicious3 {
     DEVICES = Set("A", "B", "C"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 5, HONEST_HOST = false,
     INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
+  ).*
+}
+
+// Format version 3: keygen, rekey, repair, key leaks and a forger, every rule in force.
+module protocol_pq_honest {
+  import protocol(
+    DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
+    MAX_COMMITS = 4, HONEST_HOST = true,
+    INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "on"
+  ).*
+}
+
+module protocol_pq {
+  import protocol(
+    DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
+    MAX_COMMITS = 4, HONEST_HOST = false,
+    INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "on"
   ).*
 }

@@ -11,7 +11,7 @@ module attacks_test {
     DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 4, HONEST_HOST = false,
     INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
   ).* from "./protocol"
   import basicSpells.* from "./basicSpells"
 
@@ -189,7 +189,7 @@ module honest_test {
     DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 4, HONEST_HOST = true,
     INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
   ).* from "./protocol"
   import basicSpells.* from "./basicSpells"
 
@@ -217,7 +217,7 @@ module blindForce_test {
     DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 4, HONEST_HOST = true,
     INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = true, PIN_PER_URL = false,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
   ).* from "./protocol"
   import basicSpells.* from "./basicSpells"
 
@@ -243,7 +243,7 @@ module indetAsReject_test {
     DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 4, HONEST_HOST = false,
     INDET_AS_REJECT = true, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
   ).* from "./protocol"
   import basicSpells.* from "./basicSpells"
 
@@ -266,7 +266,7 @@ module pinPerUrl_test {
     DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
     MAX_COMMITS = 4, HONEST_HOST = false,
     INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = true,
-    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "off"
   ).* from "./protocol"
   import basicSpells.* from "./basicSpells"
 
@@ -282,4 +282,216 @@ module pinPerUrl_test {
       .then(rewind(3))
       .then(fetch("A", "https"))
       .expect(not(inv_noRollbackAccepted))
+}
+
+// Format version 3 (FORMAT.md §5, §9.3, §10), every rule in force, malicious host.
+//
+// `migrated`: A initializes a classic vault (commit 1; digest 2, generation 3, vault 4),
+// enrolls B (digest 5, generation 6, seq 2), B reads it; both run keygen; A replaces
+// the set with both post-quantum keys (digest 7, generation 8, seq 3, version 3).
+// B has NOT read generation 8.
+module pq_test {
+  import protocol(
+    DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
+    MAX_COMMITS = 4, HONEST_HOST = false,
+    INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "on"
+  ).* from "./protocol"
+  import basicSpells.* from "./basicSpells"
+
+  pure def refusedWith(e: Event, r: Reason): bool = match e { | Refused(x) => x.reason == r | _ => false }
+  pure def acceptedGen(e: Event, g: GenId): bool = match e { | Accepted(x) => x.gen == g | _ => false }
+  pure val A_CLASSIC: Key = { holder: "A", kind: Classic }
+
+  action migrated = init
+    .then(commit("A", None))
+    .then(startPush("A", "ssh", "main", Some(1), false))
+    .then(deliver("A", true, Acked))
+    .then(startCompact("A", "ssh", Enroll("B")))
+    .then(deliver("A", true, Acked))
+    .then(fetch("B", "ssh"))
+    .then(keygen("A"))
+    .then(keygen("B"))
+    .then(startCompact("A", "ssh", Replace({ devs: Set("A", "B"), kind: PQ })))
+    .then(deliver("A", true, Acked))
+
+  // §9.3: one compaction moves the vault to version 3; B reads it with its new key.
+  run rekeyMovesTheVaultToVersion3Test =
+    migrated
+      .expect(host.gens.get(8).format == 3 and
+              host.gens.get(8).recipients == Set({ holder: "A", kind: PQ }, { holder: "B", kind: PQ }))
+      .then(fetch("B", "ssh"))
+      .expect(acceptedGen(ghost.lastEvent, 8) and
+              devices.get("B").pins.get({ url: "", vault: 4 }).format == 3)
+
+  // §5 / §7.4: A's classic key leaks; the forger serves a classic version-2 vault,
+  // and one labelled version 3. A, pinned at 3, refuses both before decrypting,
+  // although it still holds the classic identity.
+  run pinnedAtVersion3RefusesForgeriesTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 2, Set(A_CLASSIC), Set(A_CLASSIC)))           // digest 9, generation 10
+      .then(fetch("A", "ssh"))
+      .expect(refusedWith(ghost.lastEvent, VersionViolation))
+      .then(forge(8, 3, Set(A_CLASSIC), Set(ATTACKER_PQ)))        // digest 11, generation 12
+      .then(fetch("A", "https"))
+      .expect(refusedWith(ghost.lastEvent, VersionViolation) and inv_forgeryOnlyAtTheLimit)
+
+  // §10, the documented limit: after `forget` there is no pin, and a device that
+  // still holds its classic identity accepts the forged classic vault.
+  run firstContactWithClassicKeyAcceptsForgeryTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 2, Set(A_CLASSIC), Set(A_CLASSIC)))           // generation 10
+      .then(forget("A", "ssh"))
+      .then(fetch("A", "ssh"))
+      .expect(acceptedGen(ghost.lastEvent, 10) and
+              ghost.forgedAccepts == Set({ dev: "A", pinFormat: 0, classic: true }) and
+              inv_forgeryOnlyAtTheLimit)
+
+  // §10: deleting the classic identity closes that limit.
+  run withoutClassicKeyFirstContactRefusesForgeryTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 2, Set(A_CLASSIC), Set(A_CLASSIC)))
+      .then(dropClassic("A"))
+      .then(forget("A", "ssh"))
+      .then(fetch("A", "ssh"))
+      .expect(refusedWith(ghost.lastEvent, CannotDecrypt))
+
+  // §10: a host withholds the replacement from B, who keeps writing classic
+  // generations (allowed: B cannot know). A, pinned at 3, refuses that fork.
+  run staleClassicWriterForkRefusedTest =
+    migrated
+      .then(rewind(6))
+      .then(commit("B", Some(1)))                                 // commit 9
+      .then(startPush("B", "ssh", "main", Some(9), false))        // digest 10, generation 11
+      .then(deliver("B", true, Acked))
+      .expect(host.tip == 11 and host.gens.get(11).format == 2)
+      .then(fetch("A", "ssh"))
+      .expect(refusedWith(ghost.lastEvent, VersionViolation))
+
+  // §5 / §7.4: through a URL not yet bound, the version is unknown before
+  // decrypting, so A offers its classic identity and the forgery decrypts. The format
+  // check then refuses it: the pin, found by the vault identity inside, records 3.
+  run aliasUrlForgeryRefusedByFormatCheckTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 2, Set(A_CLASSIC), Set(A_CLASSIC)))           // generation 10
+      .then(fetch("A", "https"))
+      .expect(refusedWith(ghost.lastEvent, FormatRegression))
+
+  // §5 / §9.1: enroll keeps the version; a device without a key of the vault's kind
+  // cannot be enrolled, and rekey never moves to a lower version.
+  run setChangesKeepTheVersionTest =
+    migrated
+      .then(startCompact("A", "ssh", Replace({ devs: Set("A"), kind: Classic })))
+      .fail()
+}
+
+// Control: version 3 judged by its `recipient` lines, as first proposed. The forgery
+// with a classic stanza, a post-quantum line and an unlisted line is accepted by a
+// device pinned at version 3, and its next push is encrypted to the forger.
+module pqLinesOnly_test {
+  import protocol(
+    DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
+    MAX_COMMITS = 4, HONEST_HOST = false,
+    INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "noStanzaRule"
+  ).* from "./protocol"
+  import basicSpells.* from "./basicSpells"
+
+  pure val A_CLASSIC: Key = { holder: "A", kind: Classic }
+
+  action migrated = init
+    .then(commit("A", None))
+    .then(startPush("A", "ssh", "main", Some(1), false))
+    .then(deliver("A", true, Acked))
+    .then(startCompact("A", "ssh", Enroll("B")))
+    .then(deliver("A", true, Acked))
+    .then(fetch("B", "ssh"))
+    .then(keygen("A"))
+    .then(keygen("B"))
+    .then(startCompact("A", "ssh", Replace({ devs: Set("A", "B"), kind: PQ })))
+    .then(deliver("A", true, Acked))
+
+  run linesOnlyAcceptsTheForgeryTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 3, Set(A_CLASSIC), Set(ATTACKER_PQ, ATTACKER_OTHER)))  // generation 10
+      .then(fetch("A", "ssh"))
+      .expect(not(inv_forgeryOnlyAtTheLimit))
+      .then(commit("A", Some(1)))                                 // commit 11
+      .then(startPush("A", "ssh", "main", Some(11), false))       // digest 12, generation 13
+      .then(deliver("A", true, Acked))
+      .expect(not(inv_noGenuineV3ToAttacker))
+}
+
+// Control: a repair that reads through the version rules launders a forgery into a
+// genuine version-3 generation encrypted to the forger.
+module pqRepair_test {
+  import protocol(
+    DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
+    MAX_COMMITS = 4, HONEST_HOST = false,
+    INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "repairThroughVersion"
+  ).* from "./protocol"
+  import basicSpells.* from "./basicSpells"
+
+  pure val A_CLASSIC: Key = { holder: "A", kind: Classic }
+
+  action migrated = init
+    .then(commit("A", None))
+    .then(startPush("A", "ssh", "main", Some(1), false))
+    .then(deliver("A", true, Acked))
+    .then(startCompact("A", "ssh", Enroll("B")))
+    .then(deliver("A", true, Acked))
+    .then(fetch("B", "ssh"))
+    .then(keygen("A"))
+    .then(keygen("B"))
+    .then(startCompact("A", "ssh", Replace({ devs: Set("A", "B"), kind: PQ })))
+    .then(deliver("A", true, Acked))
+
+  run repairThroughVersionLaundersTheForgeryTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 3, Set(A_CLASSIC), Set(ATTACKER_PQ)))        // generation 10
+      .then(fetch("A", "ssh"))
+      .expect(match ghost.lastEvent { | Refused(x) => x.reason == VersionViolation | _ => false })
+      .then(startCompact("A", "ssh", Repair))                     // digest 11, generation 12
+      .then(deliver("A", true, Acked))
+      .expect(not(inv_noGenuineV3ToAttacker))
+}
+
+// Probe: without the §7.4 format check, the pinned pre-decrypt check alone misses a
+// version-2 forgery served through a URL the device has not bound yet.
+module pqNoFormat_test {
+  import protocol(
+    DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
+    MAX_COMMITS = 4, HONEST_HOST = false,
+    INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "noFormatCheck"
+  ).* from "./protocol"
+  import basicSpells.* from "./basicSpells"
+
+  pure val A_CLASSIC: Key = { holder: "A", kind: Classic }
+
+  action migrated = init
+    .then(commit("A", None))
+    .then(startPush("A", "ssh", "main", Some(1), false))
+    .then(deliver("A", true, Acked))
+    .then(startCompact("A", "ssh", Enroll("B")))
+    .then(deliver("A", true, Acked))
+    .then(fetch("B", "ssh"))
+    .then(keygen("A"))
+    .then(keygen("B"))
+    .then(startCompact("A", "ssh", Replace({ devs: Set("A", "B"), kind: PQ })))
+    .then(deliver("A", true, Acked))
+
+  run aliasUrlForgeryAcceptedWithoutFormatCheckTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 2, Set(A_CLASSIC), Set(A_CLASSIC)))           // generation 10
+      .then(fetch("A", "https"))
+      .expect(not(inv_forgeryOnlyAtTheLimit) and not(inv_noDowngradeAccepted))
 }

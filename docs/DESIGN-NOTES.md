@@ -97,8 +97,12 @@ things come for free with a number. Tools that predate version 3 stop
 at `sealed-format` with "unsupported version", instead of failing to
 decrypt with an error that reads like being revoked. And §7.4's
 existing rule that the format never goes down becomes the downgrade
-guard, with no new pin state. (The formal model does not cover the
-format check yet; adding it is part of version 3's model work.) A number alone proves nothing, though: whoever can write a
+guard, with no new pin state. That guard carries the weight: in
+`spec/protocol.qnt` (finding 6 in `spec/README.md`), removing it lets a
+forged version-2 vault in through a URL alias not bound yet, where the
+reader cannot know the version before decrypting. Removing only the
+pinned pre-decrypt check (5e) breaks nothing there; that check is
+defence in depth. A number alone proves nothing, though: whoever can write a
 manifest writes the number too. What a forger cannot meet is the
 stanza rule — to pass it, the forger must wrap the file key for a
 post-quantum recipient of the vault.

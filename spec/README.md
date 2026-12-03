@@ -1,4 +1,4 @@
-# Formal models — sealed vault format v2 (Quint)
+# Formal models — sealed vault formats 2 and 3 (Quint)
 
 Two machine-checked models of the protocol rules in `docs/FORMAT.md` §4–§9, built
 independently of each other:
@@ -311,8 +311,8 @@ docs disagree, treat that as a question to investigate, not as a verdict.
 
 | File | Contents |
 |---|---|
-| `protocol.qnt` | the parameterized model (`module protocol`) plus instances `protocol_honest`, `protocol_malicious`, `protocol_malicious3` |
-| `protocol_controls.qnt` | five negative controls, each reverting one rule |
+| `protocol.qnt` | the parameterized model (`module protocol`) plus instances `protocol_honest`, `protocol_malicious`, `protocol_malicious3`, and for version 3 `protocol_pq_honest`, `protocol_pq` |
+| `protocol_controls.qnt` | negative controls, each reverting one rule, and one redundancy probe |
 | `protocol_test.qnt` | scenario tests: concrete executions from the design notes |
 
 ### Shape
@@ -535,15 +535,109 @@ A plain `--match='Test$'` would also run basicSpells' own tests; `$M` selects on
    documented exception ("forks built from states genuine writers produced"), reached
    from honest writer behaviour.
 
+### Format version 3 (2026-12-03)
+
+Version 3 (FORMAT.md §5, §9.3, §10) is modelled behind one constant, `PQ_MODE`.
+With `"off"` (every instance and test above) nothing new can happen, and those runs
+behave as before. With `"on"`, five things are added:
+
+- **Keys.** A key is `{holder, kind}`, where kind is `Classic`, `PQ`, or `Other` (a
+  type this tool does not know). A generation has a `format`, its declared
+  `recipients`, and the `stanzas` it is really encrypted to. Devices start with a
+  classic identity only. `keygen` adds a post-quantum one; `dropClassic` deletes the
+  classic one.
+- **Set changes.** `startCompact` also takes `Replace` (§9.3: the user names every
+  key, one kind, never a lower version, own key included) and `Repair`.
+- **The forger.** `leak` makes a device's classic key breakable. `forge` (malicious
+  host only) writes a generation encrypted to leaked keys, with any version and
+  any declared lines, a fresh `-full` bundle, and a counter above every other. It
+  knows the vault identity and refs: an over-approximation.
+- **Reader rules,** in `inspect`: the pinned pre-decrypt check (only PQ identities
+  offered, stanzas must be PQ), the version rules after decrypting, the §7.4 format
+  check in the battery, and the declared-vs-actual count check. Repair skips only
+  that last check.
+- **Ghost.** `forgedAccepts` records each accepted forgery, with the pin's format
+  and whether the device held a classic identity.
+
+New invariants (in `safety`):
+
+| Invariant | Rule |
+|---|---|
+| `inv_forgeryOnlyAtTheLimit` | §10: a forgery is accepted only by a device that held a classic identity and had no version-3 pin |
+| `inv_noGenuineV3ToAttacker` | no device ever writes a version-3 generation that lists the forger's key |
+| `inv_versionMatchesKinds` | §5: a genuine generation has one kind of key, and the version of that kind |
+| `inv_noDowngradeAccepted` | §7.4: a device never accepts a lower version of a vault |
+
+A device that accepted a forgery at the limit goes on to write on the forger's
+files. That is the limit's consequence, so `inv_versionMatchesKinds` and
+`inv_oneSetPerGeneration` skip generations with a forgery in their lineage
+(`tainted`). **Both were narrowed after the first malicious runs found exactly that
+trace.** `inv_noGenuineV3ToAttacker` is not narrowed.
+
+Runs (quint 0.32.0, `--max-steps=30 --max-samples=5000 --invariant=safety`):
+
+```
+protocol_pq_honest  [ok]
+protocol_pq         [ok]
+```
+
+Witnesses on `protocol_pq` (traces out of 5000): `w_keygen` 5000, `w_classicDropped`
+4992, `w_v3Init` 4516, `w_rekeyed` 4, `w_v3Accepted` 1924, `w_forged` 4629,
+`w_versionRefused` 1634, `w_formatRegressionRefused` 5, `w_mismatchRefused` 13,
+`w_forgeryAtLimit` 62, `w_repairedForgery` 11. Rekeying needs keygen on every named
+device first, so random runs rarely reach it; `rekeyMovesTheVaultToVersion3Test`
+covers it.
+
+Controls (`protocol_controls.qnt`, same bounds):
+
+| Module | Reverts | Result |
+|---|---|---|
+| `ctl_pqLinesOnly` | 5d: judge version 3 by its `recipient` lines, not stanzas | violates `inv_forgeryOnlyAtTheLimit` and `inv_noGenuineV3ToAttacker` |
+| `ctl_pqRepairThroughVersion` | 5e: repair reads through a version-rule violation | violates `inv_noGenuineV3ToAttacker` |
+| `ctl_pqNoPinnedOrFormat` | both the pinned pre-decrypt check and the format check | violates `inv_forgeryOnlyAtTheLimit` and `inv_noDowngradeAccepted` |
+| `ctl_pqNoPinnedCheck` | the pinned pre-decrypt check only | **holds** (probe) |
+| `ctl_pqNoFormatCheck` | the format check only | violates `inv_forgeryOnlyAtTheLimit` and `inv_noDowngradeAccepted` |
+
+**Finding 6: the format check does the work; the pinned pre-decrypt check is
+defence in depth.** The pre-decrypt check knows the version only through the URL's
+binding. Through an alias URL not bound yet, the reader offers its classic identity,
+a version-2 forgery decrypts, and only the format check refuses it (the pin is found
+by the vault identity inside). `aliasUrlForgeryRefusedByFormatCheckTest` shows the
+refusal; `aliasUrlForgeryAcceptedWithoutFormatCheckTest` (`pqNoFormat_test`) shows
+the acceptance without the check. With the format check in place, the model finds
+nothing that the pre-decrypt check alone stops: a version-3 forgery with classic
+stanzas fails the version rules after decrypting too. The check stays, because it
+keeps a classic identity from ever opening a version-3 vault's files, so the
+forger's bytes are never parsed. The model cannot show that benefit.
+
+Scenario tests (`pq_test`, plus one per control):
+
+```
+M='^(rekey|pinned|firstContact|withoutClassic|staleClassic|setChanges|aliasUrl|linesOnly|repairThrough).*Test$'
+quint test protocol_test.qnt --main=pq_test          --match="$M"
+    rekeyMovesTheVaultToVersion3Test, pinnedAtVersion3RefusesForgeriesTest,
+    firstContactWithClassicKeyAcceptsForgeryTest,
+    withoutClassicKeyFirstContactRefusesForgeryTest, staleClassicWriterForkRefusedTest,
+    aliasUrlForgeryRefusedByFormatCheckTest, setChangesKeepTheVersionTest
+quint test protocol_test.qnt --main=pqLinesOnly_test --match="$M"   # linesOnlyAcceptsTheForgeryTest
+quint test protocol_test.qnt --main=pqRepair_test    --match="$M"   # repairThroughVersionLaundersTheForgeryTest
+quint test protocol_test.qnt --main=pqNoFormat_test  --match="$M"   # aliasUrlForgeryAcceptedWithoutFormatCheckTest
+```
+
+Not covered for version 3: bytes, grease stanzas, unknown tags (only `Other`
+recipient lines), age labels, and the classic-key reminder. Stanzas are matched
+by kind and count, as the code can: an X25519 stanza does not name its recipient.
+`tests/mbt_pins.rs` runs with `PQ_MODE = "off"` only, until the code exists.
+
 ### What it does NOT cover
 
 - Grammars, bytes, names, chunking, the `sealed-format` hint, `format` /
   `objectformat` (constants here), and the §6.7 file-set check. A tampered file set is
   refused before anything is applied, so it cannot change state in this abstraction.
   `protocol_core.qnt`'s P1 checks the acceptance predicate itself.
-- The declared-vs-actual stanza check and `compact --repair` (writer bugs, not
-  protocol). The §9.2 upgrade of pre-recipient vaults, and legacy pin migration and
-  `merge`.
+- Without `PQ_MODE`, the declared-vs-actual stanza check and `compact --repair`.
+  With it, both are modelled by key kind and count only (see "Format version 3").
+  The §9.2 upgrade of pre-recipient vaults, and legacy pin migration and `merge`.
 - `git gc` pruning, annotated tags, merge commits, HEAD selection, and more than one
   ref update per push.
 - Retry bounds (`MAX_ATTEMPTS`, `MAX_INDETERMINATE_ATTEMPTS`): each attempt is its own
@@ -567,6 +661,8 @@ protocol.qnt  battery / advance / promoted / stillPending /
               bundleFor / deliver (verdicts, pin_base)       ↔ src/writer.rs, src/vaultrepo.rs (PushOutcome)
               startCompact / compactWrite / newSet           ↔ src/compact.rs
               forget                                         ↔ src/pinstore.rs (forget_url)
+              versionOk / declaredMatches / offeredKeys /
+              keygen / Replace / Repair                      ↔ FORMAT.md §5, §9.3 (code: issue #1, not written yet)
               rules                                          ↔ docs/FORMAT.md §4–§9, docs/DESIGN-NOTES.md
 ```
 

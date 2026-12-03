@@ -69,6 +69,11 @@ document alone governs. Silence in the model is never permission.
 | What `forget` forfeits (§7.5) | the forget demonstration runs (`rollbackRefusedWithoutForgetTest` / `forgetForfeitsRollbackProtectionTest`) |
 | One pin per vault identity, shared by every URL alias (§7.4) | `SHARED_PIN`; negative control `neg_alias` (`staleAliasAcceptsRollbackTest`, `staleAliasAcceptsReboundSequenceTest`) |
 
+The version rules of §5 and §9.3 (version 3) are not in this model.
+`spec/protocol.qnt` checks them by sampling, with negative controls
+(`spec/README.md`). That model is not normative: for those rules, this
+document alone governs.
+
 The model also carries this format's threat model in executable form:
 its negative-control configurations demonstrate the concrete attacks
 each rule exists to stop. The model's cryptographic assumptions are
