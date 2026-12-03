@@ -636,6 +636,12 @@ impl Lab {
         Lab::build(tag, format, Identity::generate_x25519())
     }
 
+    /// A vault whose device holds a post-quantum identity only: it starts
+    /// at format version 3.
+    pub fn post_quantum(tag: &str) -> Lab {
+        Lab::build(tag, "sha1", Identity::generate_pq())
+    }
+
     /// A second vault owned by the SAME identity as `other` (two vaults of
     /// one person — Appendix A's paranoid variant).
     pub fn sharing_identity(tag: &str, other: &Lab) -> Lab {
