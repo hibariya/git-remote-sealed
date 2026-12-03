@@ -20,13 +20,14 @@ See [the decision record](docs/adr/2026-12-03-age-native-post-quantum.md).
 Breaking:
 
 - 0.3.x cannot read a version 3 vault. Update every device before you
-  run `rekey`. 0.3.x and 0.4.0 can still share a version 2 vault.
+  run `rekey`, and before you make a new vault after `keygen` (it starts
+  at version 3). 0.3.x and 0.4.0 can still share a version 2 vault.
 - `upgrade` is gone; `rekey` records the keys of a 0.2.x vault instead.
   See [the decision record](docs/adr/2026-12-03-drop-upgrade.md).
 - `sealed.recipients` and `sealed.allow-recipient-shrink` are no longer
   read. A value left behind prints a note.
 - A vault never goes back to version 2. A classic-only vault is a new
-  vault.
+  vault, pushed with an identity file that holds only the classic key.
 
 ## 0.3.3 — old copies of the vault no longer pile up on disk
 
