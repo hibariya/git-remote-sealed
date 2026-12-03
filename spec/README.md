@@ -607,6 +607,10 @@ Controls (`protocol_controls.qnt`, same bounds):
 | `ctl_pqNoFormatCheck` | the format check only | violates `inv_forgeryOnlyAtTheLimit` and `inv_noDowngradeAccepted` (at 15,000 samples; 5,000 found nothing once the forger could also add its own key) |
 | `ctl_pqAnyStanza` | the stanza rule as "some stanza is post-quantum", not "every stanza" | violates `inv_noGenuineV3ToAttacker` |
 
+Every run above was repeated on 2026-12-04, after the version 2 stanza rule, with
+the same results (`--invariant=safety`, so a failing run names the conjunction;
+the invariants in the table come from the earlier per-invariant runs).
+
 **Finding 7: "every stanza" matters because of repair.** A forger adds its own
 post-quantum stanza beside a broken classic one and declares only its own key at
 version 3. With "some stanza", a read still refuses it, by the declared-vs-actual
