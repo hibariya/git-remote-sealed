@@ -52,6 +52,10 @@ device that already reads the vault lets the new one in.
 2. There: `git-remote-sealed enroll new.pub`
 3. On the new device: set `sealed.identity`, then `git clone sealed::...`.
 
+A vault still on classic keys takes only classic keys, so `enroll`
+refuses `new.pub`. Move the vault to post-quantum keys instead, and
+name `new.pub` in the `rekey` (see below).
+
 `enroll` rewrites the vault so the new key can read the whole history.
 Every other device picks up the new key list on its next fetch.
 
@@ -93,9 +97,10 @@ classic-only vault is a new vault, pushed with an identity file that
 holds only the classic key.
 
 Once every vault you use is version 3, delete the classic key line from
-your identity file. `info` reminds you. Until then, a fresh clone or a
-newly added remote URL on that device could be fooled by someone who
-breaks the classic key.
+your identity file. `info` reminds you. Until then, a device that has
+not read the vault at version 3 yet (a fresh clone, a newly added remote
+URL, or a device that has not fetched since the move) could be fooled by
+someone who breaks the classic key.
 
 A vault made by 0.4.0 starts post-quantum if your identity file has a
 post-quantum key, and warns if it does not.

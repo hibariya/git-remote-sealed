@@ -1080,10 +1080,13 @@ Background: [design notes for §9](DESIGN-NOTES.md#section-9).
     a replacement, whoever holds an old classic recipient (a revoked
     device, a leak, or later a quantum attacker) can still produce
     a valid version 2 vault. A device pinned at version 3 refuses it
-    (§5, §7.4). A device without a pin for the vault it is shown — a
-    fresh clone, a URL this repository has not used yet (where a
-    forger can claim a new vault identity, §7.4), or after §7.5's
-    discard — that still holds a classic identity accepts it.
+    (§5, §7.4). A device with no version 3 pin for the vault it is
+    shown — a fresh clone, a URL this repository has not used yet
+    (where a forger can claim a new vault identity, §7.4), after
+    §7.5's discard, or one still pinned at version 2 that has not read
+    the replacement — that still holds a classic identity accepts it.
+    A forgery with a higher counter then makes that device refuse the
+    real generation as a rollback, until its pin is discarded.
     Removing classic identities from every device once its vaults are
     all version 3 closes that, and implementations SHOULD remind users
     to do so.
