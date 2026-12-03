@@ -330,8 +330,9 @@ reader can rely on the version and a forger cannot pick one without
 the other: [5c]
 
 - A **version 2** manifest MUST NOT declare a recipient of a listed
-  type whose Versions column does not include 2. Such a line is
-  INVALID. Unlisted types stay as §5 describes above.
+  type whose Versions column does not include 2, and no stanza in its
+  ciphertext's header may carry the stanza tag of such a type. Either is
+  INVALID. Unlisted types and tags stay as §5 describes above.
 - A **version 3** manifest MUST declare only recipients of a type
   whose Versions column includes 3, and MUST NOT be pre-recipient.
   Every non-grease stanza in its ciphertext's header MUST carry the

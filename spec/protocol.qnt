@@ -293,7 +293,7 @@ module protocol {
       g.recipients.forall(k => k.kind == PQ),        // only listed version-3 types
       stanzaRuleHolds(g, mode),                      // every stanza post-quantum
     }
-    else if (g.format == 2) g.recipients.forall(k => k.kind != PQ)
+    else if (g.format == 2) g.recipients.forall(k => k.kind != PQ) and g.stanzas.forall(k => k.kind != PQ)
     else false
 
   // §5 declared-vs-actual: stanzas counted by type equal what the lines call for;

@@ -668,6 +668,21 @@ pub fn check_version_rules(m: &Manifest, stanzas: Option<&HeaderStanzas>) -> Res
                     }
                 }
             }
+            // ...and its header carries no listed tag of another version
+            // (a version 2 vault holding a post-quantum stanza would read
+            // as classic to `info` while being something else).
+            if let Some(h) = stanzas {
+                if let Some(tag) = h
+                    .by_type
+                    .keys()
+                    .find(|t| Kind::of_tag(t).is_some_and(|k| k.version() != m.format))
+                {
+                    return violation(format!(
+                        "a version {} manifest is encrypted to a {tag} stanza, which needs another version",
+                        m.format
+                    ));
+                }
+            }
             Ok(())
         }
         Some(Kind::Pq) => {
@@ -894,6 +909,13 @@ mod tests {
         // ...but never a post-quantum line.
         let e = rule(&manifest(2, &pq_lines), pq_header.as_ref()).expect_err("pq in v2");
         assert!(e.contains("needs version 3"), "{e}");
+        // ...nor a post-quantum stanza, even with no line naming it (a
+        // forger holding a victim's post-quantum key could write that).
+        let e = rule(&manifest(2, &[]), pq_header.as_ref()).expect_err("pq stanza in v2");
+        assert!(e.contains("needs another version"), "{e}");
+        let mut plugin = classic_header.clone().expect("header");
+        plugin.by_type.insert("piv-p256".to_owned(), 1);
+        assert_eq!(rule(&v2, Some(&plugin)), Ok(()), "an unlisted tag is fine");
 
         // Version 3: post-quantum lines and post-quantum stanzas only.
         let v3 = manifest(3, &pq_lines);
