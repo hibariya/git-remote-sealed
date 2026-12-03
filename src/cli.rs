@@ -727,6 +727,10 @@ fn is_secret_key(token: &str) -> bool {
 fn shown_token(token: &str) -> String {
     if is_secret_key(token) {
         "a secret key (not shown)".into()
+    } else if token.chars().count() <= 200 {
+        // A remote name or URL whole; a post-quantum key (about 1,960
+        // characters) is shortened.
+        format!("{token:?}")
     } else {
         shorten(token)
     }
