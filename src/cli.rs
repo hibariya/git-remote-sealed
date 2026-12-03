@@ -285,9 +285,9 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<(), CliError> {
         }
         Command::Version => writeln!(
             out,
-            "git-remote-sealed {} (sealed vault format {})",
+            "git-remote-sealed {} (sealed vault formats {})",
             env!("CARGO_PKG_VERSION"),
-            crate::FORMAT_VERSION
+            crate::format_versions_text()
         )
         .map_err(|e| CliError::Io(e.to_string())),
         // Asked for, so it is not an error: stdout and exit 0. A usage
@@ -627,10 +627,7 @@ mod tests {
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
         // The FORMAT version is the load-bearing half: a helper speaking
         // version 1 at a version 2 vault is a real failure mode.
-        assert!(
-            text.contains(&format!("format {}", crate::FORMAT_VERSION)),
-            "{text}"
-        );
+        assert!(text.contains("formats 2 and 3"), "{text}");
 
         for a in [["--version"], ["-V"]] {
             assert!(

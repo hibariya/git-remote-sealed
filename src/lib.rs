@@ -29,8 +29,20 @@ pub mod srcrepo;
 pub mod vaultrepo;
 pub mod writer;
 
-/// §3 / §7.2: the format version this implementation speaks.
-pub const FORMAT_VERSION: u64 = 2;
+/// §3 / §7.2: the format versions this implementation speaks, lowest first:
+/// 2 (classic X25519 sets) and 3 (post-quantum sets). §5 ties each to its
+/// recipient types (`keys::Kind`).
+pub const FORMAT_VERSIONS: [u64; 2] = [2, 3];
+
+/// "2 and 3", for messages.
+pub fn format_versions_text() -> String {
+    let v: Vec<String> = FORMAT_VERSIONS.iter().map(u64::to_string).collect();
+    match v.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
 
 /// §3: the encrypted manifest's file name. Named for the format, not for
 /// this tool — the format has more than one implementation.

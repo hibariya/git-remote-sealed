@@ -220,8 +220,8 @@ pub fn parse_identity_file(text: &str) -> Result<Vec<Identity>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let id = Identity::from_str(line)
-            .map_err(|e| format!("line is not an age secret key: {e}"))?;
+        let id =
+            Identity::from_str(line).map_err(|e| format!("line is not an age secret key: {e}"))?;
         identities.push(id);
     }
     if identities.is_empty() {

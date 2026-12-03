@@ -181,9 +181,7 @@ impl Session {
         let result = match &inspection {
             Inspection::Empty => Ok(()),
             Inspection::Vault(prepared) => match self.vault() {
-                Ok(vault) => {
-                    reader::apply(vault, &git_dir, &identities, prepared).map_err(HelperError::from)
-                }
+                Ok(vault) => reader::apply(vault, &git_dir, prepared).map_err(HelperError::from),
                 Err(e) => Err(e),
             },
         };

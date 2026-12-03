@@ -66,11 +66,12 @@ impl BundleRecord {
     }
 }
 
-/// A validated v2 manifest.
+/// A validated manifest (version 2 or 3; §5's version rules are the
+/// reader's, since they need the ciphertext's header too).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    /// §7.2 `format` — always 2 after a successful parse; kept as a field so
-    /// the pin's format-monotonicity check (§7.4) has a value to compare.
+    /// §7.2 `format` — one of `FORMAT_VERSIONS`. The pin's format check
+    /// (§7.4) compares it, and §5 ties it to the recipient types.
     pub format: u64,
     pub object_format: ObjectFormat,
     /// §7.2 `vault` — lowercase hex, >= 128 bits.
@@ -329,11 +330,13 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedManifest, ManifestError> {
 
     let (_, format_str) = format.ok_or(ManifestError::Missing("format"))?;
     // §3/§7.2: version selection comes from this line alone; refuse
-    // versions we do not support. "2" is the only spelling of the only
-    // version this implementation speaks.
-    if format_str != "2" {
-        return Err(ManifestError::UnsupportedFormat(format_str.to_owned()));
-    }
+    // versions we do not support. "2" and "3" are the only spellings of
+    // the versions this implementation speaks (no leading zeros, §7.1).
+    let format = crate::FORMAT_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| v.to_string() == format_str)
+        .ok_or_else(|| ManifestError::UnsupportedFormat(format_str.to_owned()))?;
     let object_format = object_format.ok_or(ManifestError::Missing("objectformat"))?;
     let vault_id = vault_id.ok_or(ManifestError::Missing("vault"))?;
     let counter = counter.ok_or(ManifestError::Missing("counter"))?;
@@ -441,7 +444,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedManifest, ManifestError> {
 
     Ok(ParsedManifest {
         manifest: Manifest {
-            format: 2,
+            format,
             object_format,
             vault_id,
             counter,
@@ -855,7 +858,7 @@ mod tests {
     fn unsupported_versions_are_refused() {
         // §3: readers MUST refuse versions they do not support; Appendix A's
         // old-tool symptom expects this exact family.
-        for v in ["1", "3", "02", "2x"] {
+        for v in ["1", "4", "02", "03", "2x"] {
             let text = base_text().replace("format 2\n", &format!("format {v}\n"));
             assert_eq!(
                 parse_err(&text),
@@ -863,6 +866,21 @@ mod tests {
                 "{v}"
             );
         }
+    }
+
+    #[test]
+    fn version_3_parses_and_keeps_its_number() {
+        // §7.2: `format 3` is a supported version; §5's rules on what a
+        // version 3 set may hold need the ciphertext, so the reader applies
+        // them (`reader::check_version_rules`), not the parser.
+        let text = base_text().replace("format 2\n", "format 3\n");
+        let p = parse(text.as_bytes()).expect("format 3 parses");
+        assert_eq!(p.manifest.format, 3);
+        assert!(p
+            .manifest
+            .to_text()
+            .expect("serializes")
+            .starts_with("format 3\n"));
     }
 
     #[test]
