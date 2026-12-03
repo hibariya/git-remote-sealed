@@ -553,7 +553,10 @@ behave as before. With `"on"`, five things are added:
   own post-quantum key beside them (age will not write that mix, but a forger writes
   bytes), with any version and any declared lines, a fresh `-full` bundle, and a
   counter above every other. It knows the vault identity and refs: an
-  over-approximation.
+  over-approximation, and also a restriction. It never claims a new vault
+  identity, so a forgery through a URL not bound yet always meets the device's
+  pin for the real vault. Claiming a new identity there is first contact, which
+  FORMAT.md §10 documents as the limit; the model does not exercise it.
 - **Reader rules,** in `inspect`: the pinned pre-decrypt check (only PQ identities
   offered, stanzas must be PQ), the version rules after decrypting, the §7.4 format
   check in the battery, and the declared-vs-actual count check. Repair skips only
