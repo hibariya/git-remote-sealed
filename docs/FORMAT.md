@@ -1,4 +1,7 @@
-# Sealed Vault Format, version 2
+# Sealed Vault Format, versions 2 and 3
+
+Version 3 is version 2 with a post-quantum recipient set (§5). Every
+rule in this document applies to both versions unless it names one.
 
 Start with the [short overview](OVERVIEW.md) for an explanation of the
 files and operations. This document is the format reference;
@@ -102,7 +105,7 @@ The tree root contains only:
 | bundle files (§4) | yes | git bundles carrying the objects |
 
 `sealed-format` MUST contain the ASCII decimal version number followed by a
-single LF: currently `2`, spelled canonically (no leading zeros). It is the
+single LF: `2` or `3`, spelled canonically (no leading zeros). It is the
 only unencrypted, unauthenticated file, so treat it as a *hint*, not an
 authority.
 
@@ -135,7 +138,7 @@ canonical name (§4.1: leading zeros, an out-of-bound number, or wrong letter
 case). Readers MUST ignore it. [3b] Writers MUST NOT preserve it: they MUST
 drop it on any tree rewrite, compaction included. [3c]
 
-**Object formats.** Version 2 supports SHA-1 and SHA-256 source repositories.
+**Object formats.** Versions 2 and 3 support SHA-1 and SHA-256 source repositories.
 The vault-wide object format is declared by the manifest's `objectformat` line
 (§7.2), fixed when the vault is initialized and immutable for the vault's
 lifetime. Bundle payload version follows it strictly (§4.3). The vault
@@ -258,8 +261,9 @@ to from the manifest it validated.
 A manifest with no `recipient` line was written before this line type
 existed (a **pre-recipient** vault). Its set is whatever its writers
 were configured with. A writer MUST NOT push to such a vault; the only
-write allowed against it is the upgrade of §9.2. Readers handle it as
-any other manifest.
+writes allowed against it are the upgrade of §9.2 and the set
+replacement of §9.3. Readers handle it as any other manifest. A
+pre-recipient manifest is always version 2.
 
 Decryption requires a corresponding **identity** (secret key). This version
 defines **no write-only algorithm**: §8 requires reading the manifest, and
@@ -288,7 +292,9 @@ vault can be repaired: an implementation MAY offer a **repair**, which
 is a compaction (§9) that reads through the mismatch and rewrites the
 vault encrypted to the set the manifest declares, changing nothing
 else about the set. A repair MUST be an explicit operation, never what
-a reader does with a mismatch by default.
+a reader does with a mismatch by default. A repair MUST NOT read
+through a violation of the version rules below: unlike a mismatch,
+that can be an attack.
 
 Counting stanzas needs one care: age writes random **grease** stanzas
 into some headers on purpose, and a grease stanza is not a recipient.
@@ -300,6 +306,61 @@ MUST report the count as undeterminable rather than guess.
 
 There is no deterministic-encryption requirement anywhere in this
 format.
+
+**Recipient types.** This document lists the recipient types below.
+A type is identified by parsing the `recipient` value as age does, not
+by its prefix alone (every age recipient begins with `age1`).
+
+| Type | `recipient` value | Stanza tag | Post-quantum | Versions |
+|---|---|---|---|---|
+| X25519 | `age1…` (X25519 bech32 data) | `X25519` | no | 2 |
+| ML-KEM-768 + X25519 hybrid | `age1pq1…` (about 1,960 characters) | `mlkem768x25519` | yes | 3 |
+
+Other types (passphrase, plugins) are unlisted. Version 2 tolerates
+unlisted types as before; version 3 does not.
+
+**The version says what kind of set it is.** A vault's format version
+and its recipient types go together, in both directions, so that a
+reader can rely on the version and a forger cannot pick one without
+the other: [5c]
+
+- A **version 2** manifest MUST NOT declare a recipient of a listed
+  type whose Versions column does not include 2. Such a line is
+  INVALID. Unlisted types stay as §5 describes above.
+- A **version 3** manifest MUST declare only recipients of a type
+  whose Versions column includes 3, and MUST NOT be pre-recipient.
+  Every non-grease stanza in its ciphertext's header MUST carry the
+  stanza tag of such a type. A violation of either is INVALID. A stanza
+  tag the reader does not recognize fails this rule too, even when a
+  later revision of this document lists it: making another type valid
+  for a version is a format change. [5d]
+- Readers MUST apply these rules before the declared-vs-actual check.
+  Every line of a valid version 3 manifest is of a recognized type, so
+  for version 3 that check always applies.
+- A reader whose pin records version 3 (§7.4) MUST check the
+  manifest ciphertext's header against the version 3 stanza rule
+  **before** decrypting it, and MUST offer only identities of a type
+  valid for version 3 to decryption, for the manifest and for bundles
+  alike. Before a pin exists, the rules apply once the
+  decrypted manifest declares its version. [5e]
+- No set mixes types of different versions. age itself refuses to
+  encrypt one file to post-quantum and other recipients, and such a
+  set would be only as strong as its weakest member.
+- A writer MUST write the lowest version the recipient set's types
+  allow, and changes version only through the set replacement of §9.3,
+  which never moves to a lower version (§7.4's format check makes a
+  lower version INVALID). A vault that must go back is a new vault.
+
+**Fingerprints.** A post-quantum recipient is about 1,960 characters:
+too long to compare by eye. An implementation that shows a shortened
+recipient for people to compare across devices MUST show its
+**fingerprint**: the first 16 characters of the lowercase RFC 4648
+base32 encoding (no padding) of SHA-256 over the recipient string's
+ASCII bytes, in four groups of four joined by `-` (for example
+`k7qm-3xd2-p6ra-ve4n`). One definition for every implementation means
+a fingerprint shown on one device names the same key on another. 16
+characters are 80 bits; a shorter form is within reach of an attacker
+who generates keys until one matches. [5f]
 
 Background: [design notes for §5](DESIGN-NOTES.md#section-5).
 
@@ -329,9 +390,10 @@ Background: [design notes for §5](DESIGN-NOTES.md#section-5).
    race), recreates the mirror in the other format once.
 2. Check `sealed-format` (§3).
 3. Decrypt and validate the manifest (§7), including the
-   trust-on-first-use checks (§7.4) and then the declared-vs-actual
-   recipient check (§5). Bundles present with no manifest is a hard
-   error (§3).
+   trust-on-first-use checks (§7.4), then the version rules of §5,
+   then the declared-vs-actual recipient check (§5). A reader pinned
+   at version 3 checks the header's stanzas before decrypting (§5).
+   Bundles present with no manifest is a hard error (§3).
 4. Verify the tree against the manifest: the set of grammar-matching
    tree files MUST equal the **expected file set** (§6.7) exactly.
    Extra files (e.g. resurrected pre-compaction ciphertexts) and
@@ -411,6 +473,8 @@ line's terminator (readers accept its absence).
 
 - `format <n>` — the format version, REQUIRED, exactly once. MUST match
   `sealed-format` (§3). Version selection comes from this line alone.
+  This document defines `2` and `3`; they differ only in the recipient
+  types they allow (§5).
 - `objectformat sha1` / `objectformat sha256` — REQUIRED, exactly once.
   Fixed at vault initialization; a manifest generation that changes it
   is INVALID (enforced via the pin, §7.4).
@@ -537,7 +601,10 @@ reader below treats one. The checks:
 - **format**: monotone. A manifest whose `format` is lower than the
   pinned format is INVALID regardless of counter — same error family
   as rollback. A vault never legally downgrades, so a format
-  regression with an advancing counter is proof of a fork.
+  regression with an advancing counter is proof of a fork. Since the
+  version also says what kind of recipient set the vault has (§5),
+  this check is what keeps a post-quantum vault from being served
+  back as a classic one.
 - **objectformat**: equality. Once seen, any change is INVALID.
 - **seqfloor**: monotone nondecreasing. (This detects fork-hops that
   counter pinning provably misses; the model's negative controls carry
@@ -652,12 +719,13 @@ document the rule.
 exactly the recipient set declared by the manifest it validated in
 step 1, and MUST carry that set unchanged into the manifest it writes
 (§5). A vault-initializing write declares the set it encrypts to,
-which MUST contain at least one recipient. A writer that cannot
+which MUST contain at least one recipient, and the version §5 assigns
+to that set. A writer that cannot
 encrypt to a recipient type the manifest declares MUST refuse to write
 rather than encrypt to a subset. A writer that reads a pre-recipient
-manifest MUST NOT proceed past step 1 — the only write allowed against
-such a vault is the upgrade of §9.2 — and SHOULD tell the user so.
-Changing the set is §9.1, never a push.
+manifest MUST NOT proceed past step 1 — the only writes allowed against
+such a vault are §9.2 and §9.3 — and SHOULD tell the user so.
+Changing the set is §9.1 or §9.3, never a push.
 
 1. Fetch the vault branch; validate and read the manifest as in
    §6.1–6.4 (an empty vault — no manifest, no bundles — reads as no
@@ -839,7 +907,10 @@ but implementations SHOULD require explicit confirmation, since the
 device loses read access to the result. Adding a recipient the set
 already has, or removing one it does not have, changes nothing and
 MUST NOT write a generation. Like every other write, a set change is
-refused against a pre-recipient vault (§5): §9.2 comes first.
+refused against a pre-recipient vault (§5): §9.2 or §9.3 comes first.
+A set change keeps the vault's version: a recipient whose type is not
+valid for that version (§5) MUST be refused — adding a classic key to
+a version 3 vault, for example. Moving to another version is §9.3.
 
 A zero-ref vault (manifest-only generation, above) changes its set the
 same way, with no bundle: the rewritten manifest is encrypted to the
@@ -885,6 +956,41 @@ nothing and says so.
 Tools written before this line type read an upgraded vault (§7.3 says
 to ignore the lines) and go read-only against it (§7.3's writer rule):
 the intended outcome for a fleet upgraded one device at a time.
+
+### 9.3 Replacing the whole set
+
+A **set replacement** is a compaction (§9 steps 1–4) whose rewritten
+manifest carries a new, complete, non-empty recipient set that the
+user names in full — it is not derived from the old set — and the
+version §5 assigns to that set. `sealed-format` is rewritten to match,
+and every file is encrypted to the new set. Everything else in §9 is
+unchanged (a zero-ref vault gets a manifest-only generation). It is
+the only way a vault moves to a later version: version 2 to 3 today,
+and the same operation for any version a later revision adds. [9c] It
+applies to a version 2 vault with or without `recipient` lines, and
+MAY also replace a set within one version.
+
+- It MUST be an explicit operation, never a side effect of a push.
+- Every recipient of the new set MUST be of a type valid for one
+  version (§5), and that version MUST NOT be lower than the vault's.
+- Implementations MUST show the set they are about to record, by
+  fingerprint (§5), before recording it, and SHOULD say that comparing
+  it with what the other devices report is the user's to do.
+- Every old recipient left out of the new set loses access to the
+  result. On a version change that is every old recipient, the
+  writer's own included. When the old manifest ciphertext's recipient
+  stanza count can be determined and the new set is smaller,
+  implementations MUST refuse unless the user confirms explicitly, and
+  the confirmation MUST be told both counts and that the left-out keys
+  can no longer read the result. Unlike §9.2, a larger set is not
+  suspect here: the user names every key.
+- A replacement whose set and version equal the vault's current ones
+  changes nothing and MUST NOT write a generation.
+- Readers that do not support the new version stop at `sealed-format`
+  (§3). Every device that reads the vault needs such a reader before
+  the replacement, or it cannot read the vault until it gets one.
+- It is not retroactive: generations written before it stay encrypted
+  to the old set, and the host may keep them (§9.1, §10).
 
 Background: [design notes for §9](DESIGN-NOTES.md#section-9).
 
@@ -938,6 +1044,36 @@ Background: [design notes for §9](DESIGN-NOTES.md#section-9).
   else took the number", so it does not refuse on that basis. Any
   device that read the landed generation holds the binding confirmed
   and still refuses the fork.
+- **Classic keys and quantum attacks:** in a version 2 vault every
+  file key is wrapped with X25519, which a large quantum computer
+  could break. The rest is not the weak point: the file key is 128
+  bits and the payload is ChaCha20-Poly1305, and the digests are
+  SHA-256. Breaking a harvested file needs more than its ciphertext,
+  because age's X25519 wrap also mixes in the recipient string, which
+  the file does not carry; but recipient strings leak (old
+  configuration, pasted text, screenshots), and one leaked recipient
+  is enough to target its identity. A version 3 vault wraps with the
+  hybrid ML-KEM-768 + X25519 type: breaking it needs breaking both.
+  - The set replacement (§9.3) protects only from itself on.
+    Generations written before it stay classical, and the host may
+    keep them.
+  - A host can withhold the replacement from a device that has not
+    seen it yet. That device keeps reading, and may keep writing,
+    classical generations until it sees the new one — the fork limit
+    above, which no pin can close.
+  - Recipients are write capabilities, classic ones included. After
+    a replacement, whoever holds an old classic recipient (a revoked
+    device, a leak, or later a quantum attacker) can still produce
+    a valid version 2 vault. A device pinned at version 3 refuses it
+    (§5, §7.4). A device without a pin — a fresh clone, or after
+    §7.5's discard — that still holds a classic identity accepts it.
+    Removing classic identities from every device once its vaults are
+    all version 3 closes that, and implementations SHOULD remind users
+    to do so.
+  - Post-quantum recipients are write capabilities too. Collect them
+    for a replacement out of band, never through a classic
+    generation of the vault: that would hand them to whoever can later
+    open that generation.
 - **Formal grounding:** the reader/writer rules above are
   machine-checked at stated bounds (§2, `spec/README.md`), under
   these cryptographic assumptions: age ciphertexts cannot be created
@@ -953,6 +1089,10 @@ Background: [design notes for §9](DESIGN-NOTES.md#section-9).
   recipient, to a device that can already read and enrolls it (§9.1).
 
 ## Appendix A. Disaster recovery with stock tools
+
+A version 3 vault needs `age` 1.3.0 or later (the first release with
+post-quantum keys) and the vault's post-quantum identity
+(`AGE-SECRET-KEY-PQ-1…`) as `key.txt`; the commands are the same.
 
 Given the vault files and an identity `key.txt`: start from the `-full`
 bundle with the **highest** sequence number (an uncompacted vault has
@@ -1035,6 +1175,10 @@ See [version history](DESIGN-NOTES.md#appendix-b-version-history).
 [4d]: DESIGN-NOTES.md#note-4d
 [5a]: DESIGN-NOTES.md#note-5a
 [5b]: DESIGN-NOTES.md#note-5b
+[5c]: DESIGN-NOTES.md#note-5c
+[5d]: DESIGN-NOTES.md#note-5d
+[5e]: DESIGN-NOTES.md#note-5e
+[5f]: DESIGN-NOTES.md#note-5f
 [6a]: DESIGN-NOTES.md#note-6a
 [7a]: DESIGN-NOTES.md#note-7a
 [7b]: DESIGN-NOTES.md#note-7b
@@ -1049,3 +1193,4 @@ See [version history](DESIGN-NOTES.md#appendix-b-version-history).
 [8e]: DESIGN-NOTES.md#note-8e
 [9a]: DESIGN-NOTES.md#note-9a
 [9b]: DESIGN-NOTES.md#note-9b
+[9c]: DESIGN-NOTES.md#note-9c

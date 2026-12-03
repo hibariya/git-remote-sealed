@@ -90,6 +90,59 @@ count check exists so that a writer which encrypts to a different set
 than it declares is caught by the next reader, not by the device that can
 no longer decrypt.
 
+<a id="note-5c"></a>
+
+**5c.** Why a version number, and not a new line or a pin flag. Two
+things come for free with a number. Tools that predate version 3 stop
+at `sealed-format` with "unsupported version", instead of failing to
+decrypt with an error that reads like being revoked. And §7.4's
+existing rule that the format never goes down becomes the downgrade
+guard, with no new pin state and no new rule in the model's acceptance
+battery. A number alone proves nothing, though: whoever can write a
+manifest writes the number too. What a forger cannot meet is the
+stanza rule — to pass it, the forger must wrap the file key for a
+post-quantum recipient of the vault.
+
+<a id="note-5d"></a>
+
+**5d.** Why the rule is on the header's stanzas, not on the `recipient`
+lines. The lines are written by whoever wrote the manifest, so in a
+forgery the forger chooses them. The declared-vs-actual check does not
+help either: it is skipped when a line is of a type the reader cannot
+classify, so a forged manifest with a classic stanza, a post-quantum
+line, and one unclassifiable line would pass it and still look
+post-quantum. The stanzas are what age actually used, and a classic
+stanza is exactly what a classic identity can open. age checks types
+only when encrypting (its recipient labels); when decrypting it opens
+any stanza an identity matches, so the reader has to check. Unknown
+tags fail closed because a plugin stanza has the same shape as any
+other: a reader cannot tell a post-quantum plugin from a classic one.
+Found by a design review on 2026-12-03, together with note 5e's case.
+
+<a id="note-5e"></a>
+
+**5e.** Why a pinned reader checks the header before decrypting, and
+offers only version 3 identities. The header check gives the precise
+error — a classic stanza in a post-quantum vault — rather than a
+decryption failure that reads like "not enrolled". Leaving out classic
+identities is defense in depth: during a migration a device holds a
+classic and a post-quantum identity in one file, and the classic one
+must never be what opens a file of a post-quantum vault, even through
+a gap in some other check. The repair rule follows from the same case:
+a forged manifest with a classic stanza is also a declared-vs-actual
+mismatch, and a repair that read through it would re-encrypt the
+forger's content to the forger's declared set.
+
+<a id="note-5f"></a>
+
+**5f.** The fingerprint length. 8 characters are 40 bits of base32; a
+second key matching a given 8-character fingerprint takes about 2^40
+key generations, and fewer if the attacker may match any of several
+keys. ML-KEM key generation is fast, so that is a job for a small
+cluster, not a nation state. 16 characters (80 bits) are out of reach
+for this purpose, and still short enough to read aloud. The groups of
+four are for reading, not for parsing.
+
 <a id="section-6"></a>
 
 ## Notes for §6
@@ -233,7 +286,38 @@ pre-recipient vault is explicit for the same reason the format automates
 nothing else: it changes what the vault asserts about itself, and a
 routine push is the wrong moment to do that silently.
 
+<a id="note-9c"></a>
+
+**9c.** Why the whole set at once, and why the user names every key.
+Adding post-quantum keys one device at a time is impossible: age
+refuses to encrypt one file to post-quantum and classic recipients,
+and §5 allows one set per generation. Even if it were possible, a
+mixed generation is only as strong as its classic members. So the move
+is one compaction from an all-classic set to an all-post-quantum set.
+Nothing maps an old key to its new key, which is why the user names
+the full set, why a smaller set needs confirmation, and why the
+offline recovery key is the one most easily forgotten. Collecting the
+new keys through the vault itself (a device publishing its new key in
+a classic generation) would save the copying but was rejected: see the
+last item of §10's quantum bullet. The operation is not specific to
+post-quantum keys. When a later revision adds a version, moving to it
+is the same set replacement, so a vault has one migration path for
+every change of algorithm.
+
 ## Appendix B. Version history
+
+- **3** (2026-12-03): post-quantum vaults. A vault whose recipients are
+  age's hybrid ML-KEM-768 + X25519 type (`age1pq1…`) is version 3, and
+  only such a vault is (§5's type table). Readers check that every
+  stanza of a version 3 manifest is post-quantum, before decrypting
+  once pinned, and §7.4's format check keeps a pinned device from
+  going back to version 2. A repair never reads through these rules.
+  A vault moves from 2 to 3 by a set replacement (§9.3), the
+  algorithm-change path for later versions too. Fingerprints (§5) give
+  every implementation one short form of a long recipient. Version 2
+  now refuses post-quantum `recipient` lines and is otherwise
+  unchanged. Tools that predate version 3 stop at `sealed-format`. From
+  a design review on 2026-12-03 (issue #1).
 
 - **Errata** (2026-09-16), from a review of the first implementation
   of the extension below: §5's declared-vs-actual check compares
