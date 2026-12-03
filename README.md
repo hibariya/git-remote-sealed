@@ -17,8 +17,8 @@ add a remote with the `sealed::` prefix. Git hands every push and fetch
 to the helper.
 
 ```shell
-# make a key pair for this device
-age-keygen -o ~/.config/sealed-key.txt
+# make a post-quantum key pair for this device
+git-remote-sealed keygen -o ~/.config/sealed-key.txt
 
 cd my-secret-repo
 git config sealed.identity ~/.config/sealed-key.txt
@@ -33,62 +33,85 @@ to configure.
 Next, add a recovery key. If you lose every key, the data is gone.
 
 ```shell
-age-keygen -o recovery-key.txt        # keep this file somewhere safe, offline
-git-remote-sealed enroll age1...      # its PUBLIC half, printed by age-keygen
+# keep recovery-key.txt somewhere safe, offline
+git-remote-sealed keygen -o recovery-key.txt > recovery.pub
+git-remote-sealed enroll recovery.pub
 ```
+
+Post-quantum keys are long (about 1,960 characters), so commands take
+them from a file, and show them by a short fingerprint such as
+`uci5-27qo-5hlc-w5ix`. Compare fingerprints, not whole keys.
 
 ## Adding a device
 
 Keys never move between devices. Each device makes its own key, and a
 device that already reads the vault lets the new one in.
 
-1. On the new device: `age-keygen -o ~/.config/sealed-key.txt`. Copy the
-   public half (the `age1...` line).
-2. On a device that already reads the vault:
-   `git-remote-sealed enroll age1...`
+1. On the new device: `git-remote-sealed keygen -o ~/.config/sealed-key.txt > new.pub`.
+   Move `new.pub` (the public half) to a device that already reads the vault.
+2. There: `git-remote-sealed enroll new.pub`
 3. On the new device: set `sealed.identity`, then `git clone sealed::...`.
 
 `enroll` rewrites the vault so the new key can read the whole history.
 Every other device picks up the new key list on its next fetch.
 
-To remove a key: `git-remote-sealed revoke age1...`. Removal is not
-erasure. The host may still keep older copies that the removed key can
-read.
+To remove a key: `git-remote-sealed revoke <fingerprint>` (`info`
+lists them). Removal is not erasure. The host may still keep older
+copies that the removed key can read.
 
 ## Commands
 
-- `git-remote-sealed info` — this device's key, what it remembers about the vault, and the keys the vault is encrypted to.
-- `git-remote-sealed enroll <age1...>` — add a key.
-- `git-remote-sealed revoke <age1...>` — remove a key (`--yes` to remove this device's own key).
+- `git-remote-sealed info` — this device's key, what it remembers about the vault, and the vault's version and keys.
+- `git-remote-sealed keygen [-o <file>]` — add a post-quantum key to your identity file and print its public half. Run it again to print the same key.
+- `git-remote-sealed enroll <key-or-file>` — add a key.
+- `git-remote-sealed revoke <key-or-fingerprint>` — remove a key (`--yes` to remove this device's own key).
+- `git-remote-sealed rekey <key-or-file>...` — replace the whole key list (see below). It only shows the plan; `--yes` does it.
 - `git-remote-sealed compact` — rewrite the vault as one snapshot. Deleted history really leaves the host here. `--repair` also fixes a vault whose recorded keys do not match what it is encrypted to.
-- `git-remote-sealed upgrade` — for vaults made with 0.2.x (see below).
 - `git-remote-sealed forget --yes` — forget what this repository knows about a vault you re-created on purpose. Read its warning first.
 
-## Upgrading from 0.2.x
+A key argument can be a key, a file of keys (one per line, `#` comments),
+or `-` for stdin.
 
-Vaults made with 0.2.x do not record their keys. Run this once per
-vault, from any device that can read it:
+## Moving a vault to post-quantum keys
+
+Vaults made before 0.4.0 use classic X25519 keys. A future quantum
+computer could break those, and someone who keeps a copy of your vault
+today could read it then. To move a vault:
+
+1. Update every device to 0.4.0 or later.
+2. On each device: `git-remote-sealed keygen > <device>.pub`. This adds
+   a post-quantum key next to the classic one. For the recovery key:
+   `git-remote-sealed keygen -o recovery-key.txt > recovery.pub`.
+3. Collect the `.pub` files on one device, and check the plan:
+   `git-remote-sealed rekey *.pub`
+4. If it lists every device and the recovery key: `git-remote-sealed rekey --yes *.pub`
+
+This device's own key is added for you. A device or key not in the list
+can no longer read the vault, so check the plan. The vault is now
+format version 3; 0.3.x cannot read it. There is no way back: a
+classic-only vault is a new vault.
+
+Once every vault you use is version 3, delete the classic key line from
+your identity file. `info` reminds you. Until then, a fresh clone on that
+device could be fooled by someone who breaks the classic key.
+
+A vault made by 0.4.0 starts post-quantum if your identity file has a
+post-quantum key, and warns if it does not.
+
+## Vaults made with 0.2.x
+
+Vaults made with 0.2.x do not record their keys. Reads work, but writes
+are refused until you name every key the vault should have, once, from
+any device that can read it:
 
 ```shell
-git-remote-sealed upgrade
+git-remote-sealed rekey other-device.pub recovery.pub   # shows the plan
+git-remote-sealed rekey --yes other-device.pub recovery.pub
 ```
 
-Until then, reads work but pushes are refused with a message that says
-to run it. The recorded keys are this device's key plus the old
-`sealed.recipients` setting, and their number must match how many keys
-the vault is already encrypted to. If it does not, the upgrade is
-refused and prints both numbers. If a key is gone for good (a lost
-device), `upgrade --yes` records the smaller set and locks that key
-out. After the upgrade, delete `sealed.recipients` from your git
-config; `enroll` replaces it.
-
-Do it in this order: upgrade every old vault first, then delete the
-setting, then create new vaults. A leftover `sealed.recipients` in your
-global git config blocks the first push to a new vault, because a new
-vault starts with this device's key only.
-
-0.2.x can still read a vault written by 0.3.0, but cannot push to it.
-Upgrade each device before it pushes again. See
+The plan says how many keys the vault is encrypted to now. Post-quantum
+keys here move the vault to version 3 in the same step. The old
+`sealed.recipients` setting is no longer read; delete it. See
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Platforms
@@ -100,7 +123,7 @@ Intel Mac, build from source with `cargo install` below.
 
 ## Installation
 
-You need `git` and `age-keygen` on PATH.
+You need `git` on PATH.
 
 Download a build from the [releases page](https://github.com/hibariya/git-remote-sealed/releases), check it, and put it on your PATH:
 
@@ -132,7 +155,8 @@ age -d -i key.txt 1-full.bundle.age > full.bundle
 git clone --bare full.bundle recovered.git
 ```
 
-The full recovery steps are in [docs/FORMAT.md](docs/FORMAT.md), Appendix A.
+A post-quantum vault needs `age` 1.3.0 or later. The full recovery steps
+are in [docs/FORMAT.md](docs/FORMAT.md), Appendix A.
 
 ## The format and protocol
 
@@ -171,7 +195,6 @@ podman compose run --rm spec-full # absence proofs (40min .. hours)
 
 ## Future works
 
-- Post-quantum key support
 - Support more platforms
 
 ## License
