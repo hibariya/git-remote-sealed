@@ -645,8 +645,8 @@ by kind and count, as the code can: an X25519 stanza does not name its recipient
 `declaredMatches` has no pre-recipient exemption (the code has one): no step
 writes or forges a generation with no `recipient` lines, so a forged pre-recipient
 manifest is not modelled.
-`tests/mbt_pins.rs` replays `protocol_pq` and six `pq_test` scenarios too: the
-pins' `format`, and the pinned check through `PinStore::bound_format`.
+`tests/mbt_pins.rs` replays `protocol_pq` and seven `pq_test` scenarios too, against
+the real version-rule functions (see below).
 
 ### What it does NOT cover
 
@@ -710,14 +710,20 @@ through a driver, step by step.
   refusal, another number), and after every step it compares each device's URL
   bindings and pins with the model's `devices`.
 - **What it covers.** 300 malicious-host, 100 honest-host and 300 `protocol_pq`
-  random traces of 30 steps, plus seventeen scripted scenarios from
+  random traces of 30 steps, plus eighteen scripted scenarios from
   `protocol_test.qnt` (the forks, rollbacks, twins, the rejected-push trace, and
-  six version 3 forgeries), which reach refusals random traces rarely build.
-- **Version 3.** The version rules and the declared-vs-actual check run outside
-  the pin layer. For those refusals the driver checks only that the battery
-  passed and nothing was saved. The pinned check before decrypting reads the pin
-  through `PinStore::bound_format`, so the driver asks that function whether the
-  read must be refused, and the model must agree.
+  seven version 3 scenarios), which reach refusals random traces rarely build.
+  `setChangesKeepTheVersionTest` is left out: it ends in a disabled action, so it
+  has no trace.
+- **Version 3.** The driver builds each generation's `recipient` lines (one real
+  key per model key) and its header (stanzas by type), and asks the real
+  functions of `reader.rs`. The pinned check before decrypting: `bound_format`
+  must say the URL is pinned at 3, and `check_stanza_rule` must refuse. A read
+  refused by the version rules or the declared-vs-actual check: the battery must
+  pass, and `check_version_rules` (or `check_declared_recipients`) must refuse.
+  Every passing read and every write's base must pass `check_version_rules`, and
+  every generation a device writes must pass both. A read that passed is not held
+  to the declared check: a repair skips it on purpose.
 - **Evidence that it bites.** Putting the 0.3.1 rejection behaviour back into
   `WritePins::on_reject` fails the random run within seconds and
   `rejected_push_keeps_its_confirmation` deterministically; skipping the
@@ -725,7 +731,8 @@ through a driver, step by step.
   format check fails `alias_url_forgery_refused_by_format_check` (300
   `protocol_pq` traces did not catch it). Making `bound_format` return nothing
   fails `pinned_at_version_3_refuses_forgeries` and
-  `stale_classic_writer_fork_refused`.
+  `stale_classic_writer_fork_refused`. Weakening `check_stanza_rule` to "some
+  stanza is post-quantum" fails `mixed_stanza_forgery_refused`.
 - **What it does not cover.** Everything outside the pin layer — git, bundles,
   the host, and the writers' glue that calls `WritePins` — comes from the model as
   input. Keeping that glue thin is the point of `WritePins`.
