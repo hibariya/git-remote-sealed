@@ -381,6 +381,18 @@ module pq_test {
       .then(fetch("A", "https"))
       .expect(refusedWith(ghost.lastEvent, FormatRegression))
 
+  // §5: the forger's own post-quantum stanza beside A's broken classic one, declaring
+  // only its own key. Through a URL not bound yet A's classic identity opens it; the
+  // stanza rule refuses it, for a read and for a repair (which skips declared-vs-actual).
+  run mixedStanzaForgeryRefusedTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 3, Set(A_CLASSIC, ATTACKER_PQ), Set(ATTACKER_PQ)))   // generation 10
+      .then(fetch("A", "https"))
+      .expect(refusedWith(ghost.lastEvent, VersionViolation))
+      .then(startCompact("A", "https", Repair))
+      .expect(refusedWith(ghost.lastEvent, VersionViolation))
+
   // §5 / §9.1: enroll keeps the version; a device without a key of the vault's kind
   // cannot be enrolled, and rekey never moves to a lower version.
   run setChangesKeepTheVersionTest =
@@ -494,4 +506,40 @@ module pqNoFormat_test {
       .then(forge(8, 2, Set(A_CLASSIC), Set(A_CLASSIC)))           // generation 10
       .then(fetch("A", "https"))
       .expect(not(inv_forgeryOnlyAtTheLimit) and not(inv_noDowngradeAccepted))
+}
+
+// Control: with "some stanza is post-quantum" in place of "every stanza", a repair
+// through a URL not bound yet launders the mixed forgery.
+module pqAnyStanza_test {
+  import protocol(
+    DEVICES = Set("A", "B"), URLS = Set("ssh", "https"), REFS = Set("main", "dev"),
+    MAX_COMMITS = 4, HONEST_HOST = false,
+    INDET_AS_REJECT = false, COMPACT_BLIND_FORCE = false, PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false, PUSH_RECORDS_BASE = false, PQ_MODE = "anyStanza"
+  ).* from "./protocol"
+  import basicSpells.* from "./basicSpells"
+
+  pure val A_CLASSIC: Key = { holder: "A", kind: Classic }
+
+  action migrated = init
+    .then(commit("A", None))
+    .then(startPush("A", "ssh", "main", Some(1), false))
+    .then(deliver("A", true, Acked))
+    .then(startCompact("A", "ssh", Enroll("B")))
+    .then(deliver("A", true, Acked))
+    .then(fetch("B", "ssh"))
+    .then(keygen("A"))
+    .then(keygen("B"))
+    .then(startCompact("A", "ssh", Replace({ devs: Set("A", "B"), kind: PQ })))
+    .then(deliver("A", true, Acked))
+
+  run anyStanzaRepairLaundersTheMixedForgeryTest =
+    migrated
+      .then(leak("A"))
+      .then(forge(8, 3, Set(A_CLASSIC, ATTACKER_PQ), Set(ATTACKER_PQ)))   // generation 10
+      .then(fetch("A", "https"))
+      .expect(match ghost.lastEvent { | Refused(x) => x.reason == RecipientMismatch | _ => false })
+      .then(startCompact("A", "https", Repair))                   // digest 11, generation 12
+      .then(deliver("A", true, Acked))
+      .expect(not(inv_noGenuineV3ToAttacker))
 }

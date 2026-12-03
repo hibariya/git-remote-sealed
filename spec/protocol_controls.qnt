@@ -165,3 +165,22 @@ module ctl_pqNoFormatCheck {
     PUSH_RECORDS_BASE = false, PQ_MODE = "noFormatCheck"
   ).* from "./protocol"
 }
+
+// §5: the stanza rule weakened to "some stanza is post-quantum" -> expect
+// `inv_noGenuineV3ToAttacker` to fail. A forger adds its own post-quantum stanza beside
+// a broken classic one; the declared-vs-actual check still refuses it on a read, but a
+// repair skips that check and rewrites the vault to the forger's key.
+module ctl_pqAnyStanza {
+  import protocol(
+    DEVICES = Set("A", "B"),
+    URLS = Set("ssh", "https"),
+    REFS = Set("main", "dev"),
+    MAX_COMMITS = 4,
+    HONEST_HOST = false,
+    INDET_AS_REJECT = false,
+    COMPACT_BLIND_FORCE = false,
+    PIN_PER_URL = false,
+    SET_CHANGE_BY_PUSH = false,
+    PUSH_RECORDS_BASE = false, PQ_MODE = "anyStanza"
+  ).* from "./protocol"
+}
