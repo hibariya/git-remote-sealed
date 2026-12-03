@@ -90,6 +90,13 @@ learns the new set from the manifest. A vault written before keys were
 recorded in the manifest accepts no new pushes until it is upgraded
 once, by an explicit command, from a device that can read it.
 
+A vault encrypted to post-quantum keys is format version 3. A vault
+moves there by replacing its whole key list in one compaction, because
+one file cannot be encrypted to classic and post-quantum keys at once.
+Once a device has read a version 3 vault, it refuses to go back to
+version 2, and it checks that every key slot in the manifest's age
+header is post-quantum. Files written before the move stay classical.
+
 If all refs were deleted, compaction leaves a manifest with no bundles.
 Compaction does not guarantee erasure of copies retained by the host.
 
