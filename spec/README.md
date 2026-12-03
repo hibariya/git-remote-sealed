@@ -587,9 +587,12 @@ protocol_pq         [ok]
 ```
 
 Witnesses on `protocol_pq` (traces out of 5000): `w_keygen` 5000, `w_classicDropped`
-5000, `w_v3Init` 4501, `w_rekeyed` 4, `w_v3Accepted` 1915, `w_forged` 4668,
-`w_mixedForged` 3670, `w_versionRefused` 1680, `w_formatRegressionRefused` 6,
-`w_mismatchRefused` 9, `w_forgeryAtLimit` 35, `w_repairedForgery` 4. Rekeying needs keygen on every named
+4999, `w_v3Init` 4535, `w_rekeyed` 5, `w_v3Accepted` 1888, `w_forged` 4678,
+`w_mixedForged` 3745, `w_versionRefused` 1720, `w_formatRegressionRefused` 6,
+`w_mismatchRefused` 1, `w_forgeryAtLimit` 29, `w_repairedForgery` 5. A version 2
+header with a post-quantum stanza is a version-rule violation, so most mixed
+version 2 forgeries never reach the declared-vs-actual check;
+`mixedStanzaForgeryRefusedTest` and the e2e tests cover that check. Rekeying needs keygen on every named
 device first, so random runs rarely reach it; `rekeyMovesTheVaultToVersion3Test`
 covers it.
 
