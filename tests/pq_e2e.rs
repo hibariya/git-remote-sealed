@@ -808,3 +808,32 @@ fn a_secret_key_given_as_a_key_is_never_printed() {
         assert!(!err.contains("AGE-SECRET-KEY"), "{args:?}: {err}");
     }
 }
+
+#[test]
+fn a_device_with_only_a_post_quantum_key_meets_a_classic_vault() {
+    // §5: a version 2 vault takes classic keys only, so `enroll` of a
+    // post-quantum key is refused; the advice is the rekey.
+    let scratch = scratch("pq-only-meets-v2");
+    let classic = Identity::generate_x25519();
+    let id = identities_file(&scratch, "a.txt", &[&classic]);
+    let remote = VaultRemote::init(scratch.join("vault.git"));
+    let src = SourceRepo::init_on(scratch.join("a"), "sha1", "main");
+    src.add_remote("origin", &remote.sealed_url());
+    src.commit_file("note.md", "one\n", "first");
+    assert_ok(
+        &sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id, &[]),
+        "classic init",
+    );
+    let pq_only = identities_file(&scratch, "b.txt", &[&Identity::generate_pq()]);
+    let out = sealed_git(
+        &scratch,
+        &["clone", "-q", &remote.sealed_url(), "b"],
+        &pq_only,
+        &[],
+    );
+    assert!(!out.status.success());
+    let err = stderr_of(&out);
+    assert!(err.contains("this vault is version 2"), "{err}");
+    assert!(err.contains("move the vault to post-quantum keys"), "{err}");
+    assert!(!err.contains("enroll"), "{err}");
+}

@@ -172,6 +172,15 @@ impl fmt::Display for ReadError {
                  nothing was accepted. Do not repair or forget it: check the vault from another device"
             ),
             ReadError::NoIdentityForVersion { version } => match Kind::for_version(*version) {
+                // A classic vault takes classic keys only (§5), so enrolling
+                // a post-quantum one is refused: the way in is a rekey.
+                Some(kind @ Kind::X25519) => write!(
+                    f,
+                    "this vault is version {version}, {}, and this device has no identity of that kind. \
+                     From a device that can read it, move the vault to post-quantum keys with \
+                     `git-remote-sealed rekey`, naming this device's key (`git-remote-sealed keygen` prints it)",
+                    kind.describe()
+                ),
                 Some(kind) => write!(
                     f,
                     "this vault is version {version}, {}, and this device has no identity of that kind. \
