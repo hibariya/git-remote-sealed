@@ -129,6 +129,40 @@ impl Migrated {
     }
 }
 
+/// age refuses to encrypt to recipients whose labels differ (a
+/// post-quantum one next to an X25519 one). A forger writes bytes and is
+/// bound by no such rule: this drops the labels, so any mix goes out.
+struct NoLabels<'a>(&'a dyn age::Recipient);
+
+impl age::Recipient for NoLabels<'_> {
+    fn wrap_file_key(
+        &self,
+        file_key: &age_core::format::FileKey,
+    ) -> Result<
+        (
+            Vec<age_core::format::Stanza>,
+            std::collections::HashSet<String>,
+        ),
+        age::EncryptError,
+    > {
+        let (stanzas, _labels) = self.0.wrap_file_key(file_key)?;
+        Ok((stanzas, Default::default()))
+    }
+}
+
+fn forger_encrypt(stanzas: &[Recipient], plaintext: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let wrapped: Vec<NoLabels> = stanzas.iter().map(|r| NoLabels(r.as_age())).collect();
+    let encryptor =
+        age::Encryptor::with_recipients(wrapped.iter().map(|r| r as &dyn age::Recipient))
+            .expect("recipients");
+    let mut out = Vec::new();
+    let mut w = encryptor.wrap_output(&mut out).expect("wrap");
+    w.write_all(plaintext).expect("write");
+    w.finish().expect("finish");
+    out
+}
+
 fn forge_on(
     remote: &VaultRemote,
     src: &SourceRepo,
@@ -140,7 +174,7 @@ fn forge_on(
 ) {
     let bundle = src.bundle(&scratch.join("forged.bundle"), &["--all"]);
     let seq = real.seqfloor + 1;
-    let cipher = crypt::encrypt(stanzas, &bundle).expect("encrypt bundle");
+    let cipher = forger_encrypt(stanzas, &bundle);
     let name = sealed::names::BundleName::new(seq, true, None).expect("name");
     let mut files = vec![(name.to_string(), cipher.clone())];
     add_hint_version(&mut files, format);
@@ -165,7 +199,11 @@ fn forge_on(
         head: real.head.clone(),
         refs: real.refs.clone(),
     };
-    add_manifest_to(&mut files, stanzas, &m);
+    let text = m.to_text().expect("serializable manifest");
+    files.push((
+        "sealed-manifest.age".into(),
+        forger_encrypt(stanzas, text.as_bytes()),
+    ));
     remote.commit(&files, "main");
 }
 
@@ -582,6 +620,55 @@ fn info_shows_the_version_and_reminds_to_drop_the_classic_key() {
     let out = cli(&mx.src_a.dir, &pq_only, &["info", "origin"]);
     assert!(
         !stderr_of(&out).contains("version 3"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+// ===================== review findings =====================
+
+#[test]
+fn a_post_quantum_stanza_beside_a_broken_classic_one_is_refused() {
+    // The forger adds its own post-quantum stanza next to the victim's
+    // broken X25519 one and declares its own key at `format 3`. §5's stanza
+    // rule refuses every non-post-quantum stanza in a version 3 header —
+    // through a pinned URL, an alias not bound yet, and a fresh clone alike
+    // (the classic identity decrypts it, then the version rules refuse).
+    let mx = Migrated::new("pq-forge-mixed");
+    assert_ok(&mx.fetch_a("origin"), "a reads the real vault");
+    let leaked = mx.a_classic.to_public();
+    let attacker = Identity::generate_pq().to_public();
+    mx.forge(
+        3,
+        &[leaked.clone(), attacker.clone()],
+        &[attacker.to_string()],
+    );
+    let h = crypt::header_stanzas(&mx.remote.file_bytes("main", "sealed-manifest.age"))
+        .expect("header");
+    assert_eq!(
+        h.by_type.len(),
+        2,
+        "both kinds are in the forged header: {h}"
+    );
+
+    let alias = format!("sealed::file://{}", mx.remote.url());
+    git(&mx.src_a.dir, &["remote", "add", "alias", &alias]);
+    for remote in ["origin", "alias"] {
+        let out = mx.fetch_a(remote);
+        assert!(!out.status.success(), "{remote} must refuse");
+        let err = stderr_of(&out);
+        assert!(err.contains("invalid vault"), "{remote}: {err}");
+        assert!(err.contains("1 X25519 key(s)"), "{remote}: {err}");
+    }
+    let out = sealed_git(
+        &mx.scratch,
+        &["clone", "-q", &mx.remote.sealed_url(), "fresh"],
+        &mx.id_a,
+        &[],
+    );
+    assert!(!out.status.success(), "a fresh clone refuses it too");
+    assert!(
+        stderr_of(&out).contains("invalid vault"),
         "{}",
         stderr_of(&out)
     );

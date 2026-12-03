@@ -908,6 +908,13 @@ mod tests {
         let e = rule(&v3, classic_header.as_ref()).expect_err("classic stanza");
         assert!(e.contains("1 X25519 key(s)"), "{e}");
         assert!(rule(&v3, None).is_err(), "unreadable header fails closed");
+        // The forger's own post-quantum stanza beside a broken X25519 one.
+        let mut both = pq_header.clone().expect("header");
+        both.by_type.insert(crate::keys::X25519_TAG.to_owned(), 1);
+        assert!(
+            rule(&v3, Some(&both)).is_err(),
+            "one X25519 stanza among post-quantum ones"
+        );
         let mut unknown = pq_header.clone().expect("header");
         unknown.by_type.insert("piv-p256".to_owned(), 1);
         assert!(

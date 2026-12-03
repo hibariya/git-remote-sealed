@@ -25,6 +25,10 @@ sha2 = "=0.10.9"
 # spec/protocol.qnt against the pin layer. quint-connect's `switch!` expands
 # to `serde::` and `anyhow::` paths, so the test crate names both.
 [dev-dependencies]
+# tests/pq_e2e.rs forges a header age itself refuses to write (a
+# post-quantum stanza next to an X25519 one): its Recipient trait names
+# age_core's FileKey. The same version age pins.
+age-core = "=0.13.0"
 anyhow = "1"
 quint-connect = "0.1.2"
 serde = { version = "1", features = ["derive"] }
