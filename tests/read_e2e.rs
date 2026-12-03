@@ -11,8 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use age::x25519::Identity;
 use common::*;
+use sealed::keys::Identity;
 use sealed::manifest::{self, BundleRecord, Manifest, ObjectFormat};
 use sealed::vaultrepo::{self, VaultRepo};
 use sealed::{reader, sha256_hex};
@@ -42,7 +42,7 @@ struct Fixture {
 
 fn fixture(tag: &str, of: ObjectFormat, full_parts: Option<usize>, big: bool) -> Fixture {
     let scratch = scratch(tag);
-    let identity = Identity::generate();
+    let identity = Identity::generate_x25519();
     let recipient = identity.to_public();
     let id_file = identity_file(&scratch, &identity);
 

@@ -32,7 +32,7 @@ use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
-use age::x25519::Recipient;
+use crate::keys::Recipient;
 
 use crate::compact::{self, Compaction, SetChange};
 use crate::helper::strip_scheme;

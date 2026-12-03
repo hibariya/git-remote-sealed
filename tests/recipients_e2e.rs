@@ -10,9 +10,9 @@ mod common;
 
 use std::path::Path;
 
-use age::x25519::Identity;
 use common::*;
 use sealed::crypt;
+use sealed::keys::Identity;
 use sealed::manifest::{BundleRecord, Manifest, ObjectFormat};
 
 fn rev(repo: &Path, r: &str) -> String {
@@ -48,7 +48,7 @@ fn manifest_encrypted_to_more_keys_than_it_declares_is_refused_on_read() {
     // buggy or misconfigured writer"; readers MUST treat it as INVALID and
     // say it is not an attack. Three keys, two declared.
     let scratch = scratch("r-declared");
-    let ids: Vec<Identity> = (0..3).map(|_| Identity::generate()).collect();
+    let ids: Vec<Identity> = (0..3).map(|_| Identity::generate_x25519()).collect();
     let id_file = identity_file(&scratch, &ids[0]);
     let remote = VaultRemote::init(scratch.join("vault.git"));
     let src = SourceRepo::init(scratch.join("src"), "sha1");
@@ -105,7 +105,7 @@ fn rollback_is_reported_before_a_recipient_mismatch() {
     // substituted vault is reported as such)". A replayed generation that
     // also mismatches must say "rolled back", not "not an attack".
     let scratch = scratch("r-declared-order");
-    let ids: Vec<Identity> = (0..3).map(|_| Identity::generate()).collect();
+    let ids: Vec<Identity> = (0..3).map(|_| Identity::generate_x25519()).collect();
     let id_file = identity_file(&scratch, &ids[0]);
     let remote = VaultRemote::init(scratch.join("vault.git"));
     let src = SourceRepo::init(scratch.join("src"), "sha1");
@@ -156,7 +156,7 @@ fn compact_repair_rewrites_a_mismatched_vault_to_its_declared_set() {
     // set the manifest declares". Every other command refuses the vault
     // and names the repair.
     let scratch = scratch("r-repair");
-    let ids: Vec<Identity> = (0..3).map(|_| Identity::generate()).collect();
+    let ids: Vec<Identity> = (0..3).map(|_| Identity::generate_x25519()).collect();
     let id_file = identity_file(&scratch, &ids[0]);
     let remote = VaultRemote::init(scratch.join("vault.git"));
     let src = SourceRepo::init(scratch.join("src"), "sha1");
@@ -241,7 +241,7 @@ fn compact_repair_rewrites_a_mismatched_vault_to_its_declared_set() {
 // ===================== §9.1 enroll / revoke =====================
 
 fn stranger_file(lab: &Lab, name: &str) -> (Identity, std::path::PathBuf) {
-    let id = Identity::generate();
+    let id = Identity::generate_x25519();
     let file = identity_file_named(&lab.scratch, name, &id);
     (id, file)
 }
@@ -593,7 +593,7 @@ fn hand_built_pre_recipient_generation_is_refused_for_writes_only() {
     // The same rule against a manifest this test writes itself (no
     // `recipient` line at all), so the claim does not rest on the fixture.
     let scratch = scratch("r-pre-hand");
-    let identity = Identity::generate();
+    let identity = Identity::generate_x25519();
     let id_file = identity_file(&scratch, &identity);
     let remote = VaultRemote::init(scratch.join("vault.git"));
     let src = SourceRepo::init(scratch.join("src"), "sha1");
@@ -745,7 +745,7 @@ fn upgrade_refuses_a_larger_set_reporting_both_counts() {
     // truth."
     let fx = Fixture021::restore("r-021-larger");
     let dest = fx.clone_ok(&fx.id_a, "clone-a");
-    let stale = Identity::generate().to_public().to_string();
+    let stale = Identity::generate_x25519().to_public().to_string();
     git(&dest, &["config", "--add", "sealed.recipients", &fx.key_b]);
     git(&dest, &["config", "--add", "sealed.recipients", &stale]);
     let tip = fx.remote.tip("main");
@@ -781,7 +781,7 @@ fn upgrade_refuses_a_larger_set_reporting_both_counts() {
 fn zero_ref_pre_recipient_vault_upgrades_to_a_manifest_only_generation() {
     // §9.2: "(a zero-ref vault upgrades to a manifest-only generation)".
     let scratch = scratch("r-upgrade-zero");
-    let identity = Identity::generate();
+    let identity = Identity::generate_x25519();
     let id_file = identity_file(&scratch, &identity);
     let remote = VaultRemote::init(scratch.join("vault.git"));
     let mut files = Vec::new();

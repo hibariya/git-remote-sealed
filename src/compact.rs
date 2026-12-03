@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use age::x25519::{Identity, Recipient};
+use crate::keys::{Identity, Recipient};
 
 use crate::bundling::{self, BundleSpec, Stored};
 use crate::manifest::{BundleRecord, Manifest, MAX_COUNTER};

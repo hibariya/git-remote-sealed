@@ -18,7 +18,7 @@ path = "src/main.rs"
 # binary), sha2 for digests, std for everything else; git is invoked as a
 # subprocess, never linked.
 [dependencies]
-age = "=0.11.5"
+age = "=0.13.0"
 sha2 = "=0.10.9"
 
 # Tests only, never in the binary: tests/mbt_pins.rs replays traces of
