@@ -428,7 +428,9 @@ pub fn inspect_with(
         // has no identity of the kind the vault (by its pin, or its hint)
         // needs. Only once decryption failed: the hint picks a message,
         // never what is read.
-        let needed = pinned_format.unwrap_or(hint);
+        // The higher of the two: a device pinned at 2 meets a vault
+        // another device moved to 3 (the common case during a move).
+        let needed = pinned_format.map_or(hint, |p| p.max(hint));
         match Kind::for_version(needed) {
             Some(kind) if !offered.iter().any(|i| i.kind() == kind) => {
                 ReadError::NoIdentityForVersion { version: needed }

@@ -611,3 +611,17 @@ fn rekey_refuses_a_key_file_with_no_key() {
     assert_eq!(mx.remote.tip("main"), tip, "nothing written");
     assert_eq!(mx.manifest().recipients.len(), 2);
 }
+
+#[test]
+fn a_device_pinned_at_version_2_without_a_post_quantum_key_is_told_what_to_do() {
+    // The common case during a move: B still reads at version 2, another
+    // device moved the vault to 3, and B has no post-quantum key yet. Not
+    // age's "no matching keys", but what to run.
+    let mx = Migrated::new("pq-old-device");
+    let old = identities_file(&mx.scratch, "b-old.txt", &[&Identity::generate_x25519()]);
+    let out = sealed_git(&mx.clone_b, &["fetch", "-q", "origin"], &old, &[]);
+    assert!(!out.status.success());
+    let err = stderr_of(&out);
+    assert!(err.contains("this vault is version 3"), "{err}");
+    assert!(err.contains("git-remote-sealed keygen"), "{err}");
+}
