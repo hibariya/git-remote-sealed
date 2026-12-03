@@ -3,8 +3,11 @@
 //!
 //! - `info [<remote-or-url>]` — read-only: the vault URL, the identity
 //!   file, this device's recipient(s), what the pin remembers, and the
-//!   recipient set the vault's manifest declares (a listing-only read, §6
-//!   steps 1–4, which persists nothing);
+//!   vault's version and recipient set from its manifest (a listing-only
+//!   read, §6 steps 1–4, which persists nothing);
+//! - `keygen [-o <file>]` — add a post-quantum identity to the identity
+//!   file (or `<file>`) and print its public key (the rekey-and-keygen
+//!   ADR); a file that has one already gets no second;
 //! - `enroll <key-or-file> [<remote-or-url>]` — §9.1: add a recipient and
 //!   compact, so the whole history is readable by it;
 //! - `revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]` — §9.1:
@@ -76,6 +79,9 @@ pub enum Command {
         args: Vec<String>,
         yes: bool,
     },
+    Keygen {
+        output: Option<String>,
+    },
     /// Removed in 0.4.0; kept for one release to point to `rekey`.
     Upgrade,
     /// `--version` / `-V`. Prints the tool version AND the format version,
@@ -112,6 +118,9 @@ pub enum CliError {
     },
     /// `upgrade` is gone.
     UpgradeRemoved,
+    /// `keygen` with no file named and none configured.
+    NoKeyFile,
+    Keygen(crate::keygen::KeygenError),
     Io(String),
 }
 
@@ -146,6 +155,12 @@ impl fmt::Display for CliError {
                  \x20   git-remote-sealed rekey <key-or-file>... [<remote>]\n\
                  This device's own key is added for you. Run it without --yes first to see the plan"
             ),
+            CliError::NoKeyFile => write!(
+                f,
+                "keygen needs a file to add the key to: give -o <file>, or set SEALED_IDENTITY, \
+                 or `git config --global sealed.identity <file>`"
+            ),
+            CliError::Keygen(e) => write!(f, "{e}"),
             CliError::Io(e) => write!(f, "I/O error: {e}"),
         }
     }
@@ -176,6 +191,7 @@ impl From<PinError> for CliError {
 
 pub const USAGE: &str = "usage: git-remote-sealed <remote> <url>            (invoked by git)\n\
        git-remote-sealed info [<remote-or-url>]\n\
+       git-remote-sealed keygen [-o <file>]\n\
        git-remote-sealed enroll <key-or-file> [<remote-or-url>]\n\
        git-remote-sealed revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]\n\
        git-remote-sealed rekey [--yes] <key-or-file>... [<remote-or-url>]\n\
@@ -184,6 +200,8 @@ pub const USAGE: &str = "usage: git-remote-sealed <remote> <url>            (inv
        git-remote-sealed --version | --help\n\
 \n\
   info      show the identity, the pin, and the recipients the vault records\n\
+  keygen    add a post-quantum key to the identity file (or <file>) and\n\
+            print its public half; again, it prints the same key\n\
   enroll    add a recipient (a device or a recovery key, the PUBLIC half of\n\
             its key) and compact, so the whole history becomes readable by it\n\
   revoke    remove a recipient and compact (--yes to remove this device's own)\n\
@@ -230,6 +248,13 @@ pub fn parse_args(args: &[String]) -> Option<Result<Command, CliError>> {
             yes: p.has(YES),
             args: p.args,
         }),
+        "keygen" => match rest {
+            [] => Ok(Command::Keygen { output: None }),
+            [o, file] if o == "-o" || o == "--output" => Ok(Command::Keygen {
+                output: Some(file.clone()),
+            }),
+            _ => Err(CliError::Usage(USAGE.into())),
+        },
         "upgrade" => Ok(Command::Upgrade),
         // Before the `<remote> <url>` fallthrough: git never invokes a
         // remote helper with these, and a vault URL cannot look like one.
@@ -304,6 +329,7 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<(), CliError> {
             change_set(remote.as_deref(), SetChange::Revoke { key, yes }, out)
         }
         Command::Rekey { args, yes } => rekey(&args, yes, out),
+        Command::Keygen { output } => keygen(output.as_deref(), out),
         Command::Upgrade => Err(CliError::UpgradeRemoved),
         Command::Version => writeln!(
             out,
@@ -384,7 +410,16 @@ fn info(remote: Option<&str>, out: &mut dyn Write) -> Result<(), CliError> {
         settings.identity_path.display()
     ));
     for r in &own {
-        text.push_str(&format!("recipient:  {r} (this device)\n"));
+        // A post-quantum key is about 1,960 characters: `keygen` prints
+        // it again for copying, so `info` shows what people compare.
+        if r.starts_with("age1pq1") {
+            text.push_str(&format!(
+                "recipient:  {}  post-quantum (this device; `git-remote-sealed keygen` prints the key)\n",
+                crate::keys::fingerprint(r)
+            ));
+        } else {
+            text.push_str(&format!("recipient:  {r} (this device)\n"));
+        }
     }
     // §7.4 (M7): what this device remembers about the vault. Appendix A's
     // recovery checks ask a human to compare the vault id, and the rollback
@@ -444,10 +479,14 @@ fn info(remote: Option<&str>, out: &mut dyn Write) -> Result<(), CliError> {
     // device cannot reach right now still got everything above.
     let mut text = String::new();
     match declared_recipients(&settings, &url) {
-        Ok(Some(set)) if set.is_empty() => text.push_str(
-            "recipients: not recorded in this vault yet (record them with `git-remote-sealed rekey`)\n",
-        ),
-        Ok(Some(set)) => {
+        Ok(Some((format, set))) if set.is_empty() => {
+            text.push_str(&format!("format:     {}\n", version_label(format)));
+            text.push_str(
+                "recipients: not recorded in this vault yet (record them with `git-remote-sealed rekey`)\n",
+            )
+        }
+        Ok(Some((format, set))) => {
+            text.push_str(&format!("format:     {}\n", version_label(format)));
             for r in &set {
                 text.push_str(&format!("recipients: {}\n", marked(r, &own)));
             }
@@ -458,11 +497,108 @@ fn info(remote: Option<&str>, out: &mut dyn Write) -> Result<(), CliError> {
         Err(e) => text.push_str(&format!("recipients: (vault unreadable: {e})\n")),
     }
     text.push_str(
-        "            To add a device: run `git-remote-sealed enroll <its age1... key>` here,\n\
+        "            To add a device: run `git-remote-sealed enroll <its key or key file>` here,\n\
          \x20           then clone there. Keys never move between devices; the new device's\n\
-         \x20           own `git-remote-sealed info` shows the key to enroll.\n",
+         \x20           own `git-remote-sealed info` (or `keygen`) shows the key to enroll.\n",
     );
-    emit(out, &text)
+    emit(out, &text)?;
+    classic_reminder(&settings);
+    Ok(())
+}
+
+/// The rekey-and-keygen ADR: once every sealed vault of this repository is
+/// version 3, a classic identity here reads none of them — and FORMAT.md
+/// §10's first-contact limit is exactly a device that still holds one.
+/// Say so (stderr), from what the pins record: no network.
+fn classic_reminder(settings: &Settings) {
+    let classic: Vec<String> = settings
+        .own_recipients()
+        .iter()
+        .filter(|r| r.kind() == Kind::X25519)
+        .map(Recipient::fingerprint)
+        .collect();
+    if classic.is_empty() {
+        return;
+    }
+    let pins = PinStore::new(&vaultrepo::sealed_root(&settings.git_dir));
+    let mut formats = Vec::new();
+    for name in srcrepo::remote_names(&settings.git_dir).unwrap_or_default() {
+        if let Ok(Some(url)) = srcrepo::remote_url(&settings.git_dir, &name) {
+            if url.starts_with("sealed::") {
+                formats.push(
+                    pins.load_for_url(strip_scheme(&url))
+                        .ok()
+                        .flatten()
+                        .map(|p| p.format),
+                );
+            }
+        }
+    }
+    if formats.is_empty() || formats.iter().any(|f| *f != Some(3)) {
+        return;
+    }
+    eprintln!(
+        "git-remote-sealed: note: every sealed vault of this repository is version 3 (post-quantum).\n\
+         \x20 This device's classic key ({}) reads none of them. Once no other repository needs it,\n\
+         \x20 delete it from {}: a fresh clone on a device that still holds it can be served a\n\
+         \x20 forged classic vault by someone who breaks that key (FORMAT.md §10).",
+        classic.join(", "),
+        settings.identity_path.display()
+    );
+}
+
+/// `keygen` (the rekey-and-keygen ADR): stdout gets only the public key,
+/// so `keygen >> keys.txt` collects it; the rest goes to stderr.
+fn keygen(output: Option<&str>, out: &mut dyn Write) -> Result<(), CliError> {
+    let configured = configured_identity_path();
+    let path = match (output, &configured) {
+        (Some(o), _) => std::path::PathBuf::from(o),
+        (None, Some(c)) => c.clone(),
+        (None, None) => return Err(CliError::NoKeyFile),
+    };
+    let result = crate::keygen::add_pq_identity(&path).map_err(CliError::Keygen)?;
+    let (public, added) = match result {
+        crate::keygen::Keygen::Added(r) => (r, true),
+        crate::keygen::Keygen::Existing(r) => (r, false),
+    };
+    emit(out, &format!("{public}\n"))?;
+    if added {
+        eprintln!(
+            "git-remote-sealed: added a post-quantum key to {} (fingerprint {}).\n\
+             \x20 Its public half is on stdout: give it to the device that runs `git-remote-sealed rekey`.",
+            path.display(),
+            public.fingerprint()
+        );
+    } else {
+        eprintln!(
+            "git-remote-sealed: {} already holds a post-quantum key (fingerprint {}); nothing written.\n\
+             \x20 Its public half is on stdout.",
+            path.display(),
+            public.fingerprint()
+        );
+    }
+    if configured.is_none() {
+        eprintln!(
+            "git-remote-sealed: to use it: git config --global sealed.identity {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// The identity file `Settings` would read, without reading it (it may
+/// not exist yet) and without needing a repository (`--global` config
+/// works outside one).
+fn configured_identity_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("SEALED_IDENTITY") {
+        return Some(p.into());
+    }
+    let output = std::process::Command::new("git")
+        .args(["config", "--get", "sealed.identity"])
+        .output()
+        .ok()?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !value.is_empty()).then(|| value.into())
 }
 
 /// Write and flush: `info` prints in two halves, and the first must reach
@@ -492,15 +628,16 @@ fn marked(recipient: &str, own: &BTreeSet<String>) -> String {
     format!("{}  {kind}{mine}", crate::keys::fingerprint(recipient))
 }
 
-/// The recipient set the vault's manifest declares (`None` = empty vault).
+/// The version and recipient set the vault's manifest declares (`None` =
+/// empty vault).
 fn declared_recipients(
     settings: &Settings,
     url: &str,
-) -> Result<Option<BTreeSet<String>>, CliError> {
+) -> Result<Option<(u64, BTreeSet<String>)>, CliError> {
     let vault = VaultRepo::open(&settings.git_dir, url)?;
     match reader::inspect(&vault, &settings.identities).map_err(WriteError::Read)? {
         Inspection::Empty => Ok(None),
-        Inspection::Vault(p) => Ok(Some(p.manifest().recipients.clone())),
+        Inspection::Vault(p) => Ok(Some((p.manifest().format, p.manifest().recipients.clone()))),
     }
 }
 
@@ -681,7 +818,9 @@ fn rekey(args: &[String], yes: bool, out: &mut dyn Write) -> Result<(), CliError
         return emit(out, "Nothing written. Run again with --yes to do it.\n");
     }
     drop(vault);
-    change_set(remote, SetChange::Replace { keys, yes: true }, out)
+    change_set(remote, SetChange::Replace { keys, yes: true }, out)?;
+    classic_reminder(&settings);
+    Ok(())
 }
 
 /// `compact`, `enroll`, `revoke`, `rekey --yes`: a compaction (§9), with
@@ -968,6 +1107,30 @@ mod tests {
             );
         }
         assert!(CliError::UpgradeRemoved.to_string().contains("rekey"));
+        for (a, output) in [
+            (vec!["keygen"], None),
+            (vec!["keygen", "-o", "k.txt"], Some("k.txt".to_owned())),
+            (
+                vec!["keygen", "--output", "k.txt"],
+                Some("k.txt".to_owned()),
+            ),
+        ] {
+            assert_eq!(
+                parse_args(&args(&a)).map(Result::ok),
+                Some(Some(Command::Keygen { output })),
+                "{a:?}"
+            );
+        }
+        for a in [
+            vec!["keygen", "-o"],
+            vec!["keygen", "k.txt"],
+            vec!["keygen", "--yes"],
+        ] {
+            assert!(
+                matches!(parse_args(&args(&a)), Some(Err(CliError::Usage(_)))),
+                "{a:?}"
+            );
+        }
         // rekey: any number of key sources, `-` included, and --yes anywhere.
         assert_eq!(
             parse_args(&args(&["rekey", "keys.txt", "-", "--yes", "origin"])).map(Result::ok),

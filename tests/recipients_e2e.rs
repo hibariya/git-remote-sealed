@@ -512,7 +512,8 @@ impl Fixture021 {
             &std::fs::read_to_string(&self.id_a).expect("identity"),
         )
         .expect("parses")
-        .remove(0);
+        .pop()
+        .expect("a key"); // the newest: `keygen` appends
         self.remote.manifest("main", &identity)
     }
 }
@@ -708,6 +709,34 @@ fn rekey_records_the_keys_of_a_pre_recipient_vault_then_pushes_resume() {
         text.contains(&format!("recipients: {fp_b}  classic (this device)")),
         "{text}"
     );
+}
+
+#[test]
+fn a_pre_recipient_vault_can_go_straight_to_version_3() {
+    // README, "Vaults made with 0.2.x": post-quantum keys in the one
+    // rekey move the vault to version 3 in the same step.
+    let fx = Fixture021::restore("r-021-pq");
+    let dest = fx.clone_ok(&fx.id_a, "clone-a");
+    let keygen = |id: &Path| {
+        let out = cli(&dest, id, &["keygen"]);
+        assert_ok(&out, "keygen");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    keygen(&fx.id_a);
+    let b_pq = keygen(&fx.id_b);
+    let out = cli(&dest, &fx.id_a, &["rekey", "--yes", &b_pq, "origin"]);
+    assert_ok(&out, "rekey to post-quantum keys");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("version 2, classic (X25519) -> version 3"),
+        "{text}"
+    );
+    let m = fx.manifest();
+    assert_eq!(m.format, 3);
+    assert_eq!(m.recipients.len(), 2);
+    assert!(m.recipients.iter().all(|r| r.starts_with("age1pq1")));
+    assert_eq!(fx.remote.file_bytes("main", "sealed-format"), b"3\n");
+    assert_ok(&fx.clone_as(&fx.id_b, "clone-b"), "B reads version 3");
 }
 
 #[test]

@@ -498,3 +498,91 @@ fn first_contact_holding_a_classic_identity_is_the_documented_limit() {
         "without the classic identity the forgery cannot be opened"
     );
 }
+
+// ===================== keygen and the reminder =====================
+
+#[test]
+fn keygen_adds_one_post_quantum_key_and_prints_only_its_public_half() {
+    // The rekey-and-keygen ADR: stdout gets only the public key (so
+    // `keygen >> keys.txt` collects it), the identity file keeps its
+    // classic key, and a second run prints the same key.
+    let scratch = scratch("pq-keygen");
+    let classic = Identity::generate_x25519();
+    let id = identities_file(&scratch, "key.txt", &[&classic]);
+    let src = SourceRepo::init_on(scratch.join("src"), "sha1", "main");
+    let out = cli(&src.dir, &id, &["keygen"]);
+    assert_ok(&out, "keygen");
+    let public = stdout_of(&out);
+    let key: Recipient = public.trim().parse().expect("stdout is one recipient");
+    assert_eq!(public, format!("{key}\n"), "nothing else on stdout");
+    assert!(public.starts_with("age1pq1"), "{public}");
+    assert!(
+        stderr_of(&out).contains("added a post-quantum key"),
+        "{}",
+        stderr_of(&out)
+    );
+    let ids = sealed::settings::parse_identity_file(&std::fs::read_to_string(&id).expect("read"))
+        .expect("parses");
+    assert_eq!(ids.len(), 2, "the classic key stays");
+
+    let again = cli(&src.dir, &id, &["keygen"]);
+    assert_ok(&again, "keygen again");
+    assert_eq!(stdout_of(&again), public);
+    assert!(
+        stderr_of(&again).contains("nothing written"),
+        "{}",
+        stderr_of(&again)
+    );
+
+    // -o: another file, created; the hint says how to use it.
+    let other = scratch.join("other.txt");
+    let out = cli(
+        &src.dir,
+        &id,
+        &["keygen", "-o", other.to_str().expect("utf8")],
+    );
+    assert_ok(&out, "keygen -o");
+    assert_ne!(stdout_of(&out), public);
+    assert!(other.exists());
+    // info names the own post-quantum key by fingerprint, not in full.
+    let out = cli(&src.dir, &id, &["info", "sealed::/nonexistent"]);
+    let text = stdout_of(&out);
+    assert!(
+        text.contains(&format!(
+            "recipient:  {}  post-quantum (this device",
+            key.fingerprint()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(public.trim()), "{text}");
+}
+
+#[test]
+fn info_shows_the_version_and_reminds_to_drop_the_classic_key() {
+    let mx = Migrated::new("pq-info");
+    assert_ok(&mx.fetch_a("origin"), "a reads");
+    let out = cli(&mx.src_a.dir, &mx.id_a, &["info", "origin"]);
+    assert_ok(&out, "info");
+    let text = stdout_of(&out);
+    assert!(
+        text.contains("format:     version 3, post-quantum (ML-KEM-768 + X25519)"),
+        "{text}"
+    );
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("every sealed vault of this repository is version 3"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&mx.a_classic.to_public().fingerprint()),
+        "{err}"
+    );
+    // Without the classic identity there is nothing to remind about.
+    let pq_only = identities_file(&mx.scratch, "a-pq.txt", &[&mx.a_pq]);
+    let out = cli(&mx.src_a.dir, &pq_only, &["info", "origin"]);
+    assert!(
+        !stderr_of(&out).contains("version 3"),
+        "{}",
+        stderr_of(&out)
+    );
+}
