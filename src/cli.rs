@@ -360,7 +360,8 @@ fn resolve_remote(git_dir: &Path, arg: Option<&str>) -> Result<(String, String),
                 return Ok((a.to_owned(), strip_scheme(a).to_owned()));
             }
             Err(CliError::NoSealedRemote(format!(
-                "{a:?} is neither a remote of this repository nor a sealed:: URL"
+                "{} is neither a remote of this repository nor a sealed:: URL",
+                shown_token(a)
             )))
         }
         None => {
@@ -580,7 +581,10 @@ fn keygen(output: Option<&str>, out: &mut dyn Write) -> Result<(), CliError> {
     if configured.is_none() {
         eprintln!(
             "git-remote-sealed: to use it: git config --global sealed.identity {}",
-            path.display()
+            // Absolute: a global setting is read from every directory.
+            std::fs::canonicalize(&path)
+                .unwrap_or(path.clone())
+                .display()
         );
     }
     Ok(())
@@ -701,18 +705,31 @@ fn is_key_source(arg: &str) -> bool {
 }
 
 fn parse_recipient(token: &str) -> Result<Recipient, CliError> {
-    // An identity file given where a key belongs is an easy mix-up: no
-    // part of a secret key goes to the terminal (or a log).
-    if token.to_ascii_uppercase().starts_with("AGE-SECRET-KEY") {
+    if is_secret_key(token) {
         return Err(CliError::BadRecipient {
-            token: "a secret key (not shown)".into(),
+            token: shown_token(token),
             detail: "this is the SECRET half of a key, the line that stays on its device".into(),
         });
     }
     Recipient::from_str(token).map_err(|detail| CliError::BadRecipient {
-        token: shorten(token),
+        token: shown_token(token),
         detail,
     })
+}
+
+fn is_secret_key(token: &str) -> bool {
+    token.to_ascii_uppercase().starts_with("AGE-SECRET-KEY")
+}
+
+/// A user's argument as an error message may show it. An identity given
+/// where a key or remote belongs is an easy mix-up: no part of a secret
+/// key goes to the terminal (or a log). Anything long is shortened.
+fn shown_token(token: &str) -> String {
+    if is_secret_key(token) {
+        "a secret key (not shown)".into()
+    } else {
+        shorten(token)
+    }
 }
 
 /// A token for an error message: whole when short, else its ends.

@@ -797,15 +797,21 @@ fn a_secret_key_given_as_a_key_is_never_printed() {
     // Giving the identity file where a public key belongs is an easy
     // mix-up; no part of the secret may reach the terminal.
     let mx = Migrated::new("pq-secret-arg");
+    let secret = sealed::keys::expose(&mx.a_pq.to_secret_string()).to_owned();
     for args in [
         vec!["enroll", mx.id_a.to_str().expect("utf8"), "origin"],
         vec!["rekey", mx.id_a.to_str().expect("utf8"), "origin"],
+        // The secret itself, as the only argument: rekey takes it for the
+        // remote, and that refusal must not echo it either.
+        vec!["rekey", secret.as_str()],
+        vec!["rekey", secret.as_str(), "origin"],
     ] {
         let out = cli(&mx.src_a.dir, &mx.id_a, &args);
         assert!(!out.status.success(), "{args:?}");
         let err = stderr_of(&out);
         assert!(err.contains("a secret key (not shown)"), "{args:?}: {err}");
         assert!(!err.contains("AGE-SECRET-KEY"), "{args:?}: {err}");
+        assert!(!err.contains(&secret[20..40]), "{args:?}: {err}");
     }
 }
 
