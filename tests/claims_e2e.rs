@@ -13,9 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use age::secrecy::ExposeSecret;
-use age::x25519::Identity;
 use common::appendix_a as recipe;
 use common::*;
+use sealed::keys::Identity;
 use sealed::manifest::{self, BundleRecord, Manifest, ObjectFormat};
 use sealed::{crypt, sha256_hex};
 
@@ -769,7 +769,7 @@ fn pushes_follow_the_remote_head_to_a_non_main_branch() {
     // §3: a non-empty remote's default branch (remote HEAD) is the vault
     // branch — here `trunk`, never `main`.
     let scratch = scratch("c-trunk");
-    let identity = Identity::generate();
+    let identity = Identity::generate_x25519();
     let id_file = identity_file(&scratch, &identity);
     let remote = VaultRemote::init_named(scratch.join("vault.git"), "sha1", "trunk");
     let src = SourceRepo::init(scratch.join("src"), "sha1");
@@ -803,7 +803,7 @@ fn dangling_remote_head_falls_back_to_main_then_the_first_branch() {
     // dangling): use `main` if a branch of that name exists, else the
     // lexicographically first branch."
     let scratch = scratch("c-dangling");
-    let identity = Identity::generate();
+    let identity = Identity::generate_x25519();
     let id_file = identity_file(&scratch, &identity);
     let remote = VaultRemote::init_named(scratch.join("vault.git"), "sha1", "gone");
     let src = SourceRepo::init(scratch.join("src"), "sha1");
@@ -867,8 +867,8 @@ fn enrolled_recipients_can_each_clone_and_info_lists_them() {
     // the whole history from its first fetch — the README's "Adding a
     // device or a recovery key". `info` shows the set, this device marked.
     let lab = Lab::new("c-three");
-    let second = Identity::generate();
-    let third = Identity::generate();
+    let second = Identity::generate_x25519();
+    let third = Identity::generate_x25519();
     let second_file = identity_file_named(&lab.scratch, "second.txt", &second);
     let third_file = identity_file_named(&lab.scratch, "third.txt", &third);
     let src = lab.source("src");
@@ -938,7 +938,7 @@ fn wrong_bundle_header_version_is_refused_both_ways() {
     // §4.3: "a v3 bundle in a sha1 vault is an error, not a tolerance" —
     // and the mirror image.
     let scratch = scratch("c-header");
-    let identity = Identity::generate();
+    let identity = Identity::generate_x25519();
     let id_file = identity_file(&scratch, &identity);
     let recipient = identity.to_public();
 
@@ -1090,6 +1090,6 @@ fn interop_fixture_round_trips_and_is_exported_on_request() {
             lab.files()
         );
         let secret = fs::read_to_string(dir.join("identity.txt")).expect("identity");
-        assert!(secret.contains(lab.identity.to_string().expose_secret()));
+        assert!(secret.contains(lab.identity.to_secret_string().expose_secret()));
     }
 }

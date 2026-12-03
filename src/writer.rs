@@ -36,8 +36,8 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use crate::keys::{Identity, Recipient};
 use age::secrecy::ExposeSecret;
-use age::x25519::{Identity, Recipient};
 
 use crate::bundling::{self, BundleError, BundleSpec, Stored};
 use crate::crypt::{self, CryptError, HeaderStanzas};
@@ -1187,8 +1187,8 @@ pub(crate) fn build_commit(
 /// from the same CSPRNG the crypto already relies on: a freshly generated
 /// X25519 secret, hashed — 256 bits, dependency-free.
 fn fresh_vault_id() -> String {
-    let secret = Identity::generate();
-    sha256_hex(secret.to_string().expose_secret().as_bytes())
+    let secret = Identity::generate_x25519();
+    sha256_hex(secret.to_secret_string().expose_secret().as_bytes())
 }
 
 #[cfg(test)]

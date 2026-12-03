@@ -23,7 +23,7 @@ use std::fmt;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-use age::x25519::Identity;
+use crate::keys::Identity;
 
 use crate::reader::{self, Inspection, ReadError};
 use crate::settings::{Settings, SettingsError};

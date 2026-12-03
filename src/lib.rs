@@ -19,6 +19,7 @@ pub mod crypt;
 mod durable;
 pub mod helper;
 mod json;
+pub mod keys;
 pub mod manifest;
 pub mod names;
 pub mod pinstore;

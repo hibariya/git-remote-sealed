@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 
-use age::x25519::{Identity, Recipient};
+use crate::keys::{Identity, Recipient};
 
 #[derive(Debug)]
 pub enum CryptError {
@@ -30,9 +30,8 @@ impl std::error::Error for CryptError {}
 /// Encrypt `plaintext` to the recipient set (§5: one or more recipients,
 /// binary age v1 output).
 pub fn encrypt(recipients: &[Recipient], plaintext: &[u8]) -> Result<Vec<u8>, CryptError> {
-    let encryptor =
-        age::Encryptor::with_recipients(recipients.iter().map(|r| r as &dyn age::Recipient))
-            .map_err(|e| CryptError::Encrypt(e.to_string()))?;
+    let encryptor = age::Encryptor::with_recipients(recipients.iter().map(Recipient::as_age))
+        .map_err(|e| CryptError::Encrypt(e.to_string()))?;
     let mut ciphertext = Vec::new();
     let mut writer = encryptor
         .wrap_output(&mut ciphertext)
@@ -56,9 +55,8 @@ pub fn encrypt_stream<R: Read, W: Write>(
     mut input: R,
     output: W,
 ) -> Result<(u64, W), CryptError> {
-    let encryptor =
-        age::Encryptor::with_recipients(recipients.iter().map(|r| r as &dyn age::Recipient))
-            .map_err(|e| CryptError::Encrypt(e.to_string()))?;
+    let encryptor = age::Encryptor::with_recipients(recipients.iter().map(Recipient::as_age))
+        .map_err(|e| CryptError::Encrypt(e.to_string()))?;
     let mut writer = encryptor
         .wrap_output(output)
         .map_err(|e| CryptError::Encrypt(e.to_string()))?;
@@ -221,7 +219,7 @@ pub fn decrypt_stream<R: Read, W: Write>(
 ) -> Result<u64, CryptError> {
     let decryptor = age::Decryptor::new(input).map_err(|e| CryptError::Decrypt(e.to_string()))?;
     let mut reader = decryptor
-        .decrypt(identities.iter().map(|i| i as &dyn age::Identity))
+        .decrypt(identities.iter().map(Identity::as_age))
         .map_err(|e| CryptError::Decrypt(e.to_string()))?;
     std::io::copy(&mut reader, output).map_err(|e| CryptError::Decrypt(e.to_string()))
 }
@@ -233,7 +231,7 @@ mod tests {
     #[test]
     fn recipient_count_matches_the_number_encrypted_to() {
         for n in 1..=4usize {
-            let ids: Vec<Identity> = (0..n).map(|_| Identity::generate()).collect();
+            let ids: Vec<Identity> = (0..n).map(|_| Identity::generate_x25519()).collect();
             let rcpts: Vec<Recipient> = ids.iter().map(Identity::to_public).collect();
             let ct = encrypt(&rcpts, b"hello").expect("encrypt");
             assert_eq!(recipient_count(&ct), Some(n), "for {n} recipients");
@@ -268,8 +266,8 @@ mod tests {
     fn declared_stanzas_follow_the_recipient_types() {
         // §5: what the `recipient` lines call for, by type; a type this
         // implementation cannot classify makes the set incomparable.
-        let a = Identity::generate().to_public().to_string();
-        let b = Identity::generate().to_public().to_string();
+        let a = Identity::generate_x25519().to_public().to_string();
+        let b = Identity::generate_x25519().to_public().to_string();
         let d = declared_stanzas([&a, &b]).expect("two X25519 lines");
         assert_eq!(
             d.by_type,
@@ -287,8 +285,8 @@ mod tests {
     #[test]
     fn round_trips_to_multiple_recipients() {
         // §5: all files encrypted to the recipient set; any identity opens.
-        let id_a = Identity::generate();
-        let id_b = Identity::generate();
+        let id_a = Identity::generate_x25519();
+        let id_b = Identity::generate_x25519();
         let recipients = vec![id_a.to_public(), id_b.to_public()];
         let ciphertext = encrypt(&recipients, b"# v2 git bundle\n").expect("encrypts");
         assert_ne!(&ciphertext, b"# v2 git bundle\n");
@@ -300,15 +298,15 @@ mod tests {
 
     #[test]
     fn wrong_identity_fails() {
-        let id = Identity::generate();
-        let other = Identity::generate();
+        let id = Identity::generate_x25519();
+        let other = Identity::generate_x25519();
         let ciphertext = encrypt(&[id.to_public()], b"secret").expect("encrypts");
         assert!(decrypt(&[other], &ciphertext).is_err());
     }
 
     #[test]
     fn decrypt_stream_round_trips_and_reports_length() {
-        let id = Identity::generate();
+        let id = Identity::generate_x25519();
         let payload = vec![0xa5u8; 300_000]; // spans several age STREAM chunks
         let ciphertext = encrypt(&[id.to_public()], &payload).expect("encrypts");
         let mut out = Vec::new();
@@ -319,7 +317,7 @@ mod tests {
 
     #[test]
     fn encrypt_stream_round_trips() {
-        let id = Identity::generate();
+        let id = Identity::generate_x25519();
         let payload = vec![0x5au8; 200_000];
         let (n, cipher) =
             encrypt_stream(&[id.to_public()], payload.as_slice(), Vec::new()).expect("encrypts");
@@ -330,7 +328,7 @@ mod tests {
     #[test]
     fn tampered_ciphertext_fails_loudly() {
         // §10: the age file authenticates its whole plaintext on decryption.
-        let id = Identity::generate();
+        let id = Identity::generate_x25519();
         let mut ciphertext = encrypt(&[id.to_public()], b"payload bytes").expect("encrypts");
         let last = ciphertext.len() - 1;
         ciphertext[last] ^= 0x01;

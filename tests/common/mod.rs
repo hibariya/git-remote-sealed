@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret;
-use age::x25519::{Identity, Recipient};
+use sealed::keys::{Identity, Recipient};
 use sealed::manifest::{self, BundleRecord, Manifest};
 use sealed::names::BundleName;
 use sealed::{crypt, sha256_hex};
@@ -400,7 +400,7 @@ pub fn identity_file_named(dir: &Path, name: &str, identity: &Identity) -> PathB
     let text = format!(
         "# created: by the sealed-rs tests\n# public key: {}\n{}\n",
         identity.to_public(),
-        identity.to_string().expose_secret()
+        identity.to_secret_string().expose_secret()
     );
     fs::write(&path, text).expect("write identity file");
     path
@@ -610,14 +610,14 @@ impl Lab {
     }
 
     pub fn with_remote_format(tag: &str, format: &str) -> Lab {
-        Lab::build(tag, format, Identity::generate())
+        Lab::build(tag, format, Identity::generate_x25519())
     }
 
     /// A second vault owned by the SAME identity as `other` (two vaults of
     /// one person — Appendix A's paranoid variant).
     pub fn sharing_identity(tag: &str, other: &Lab) -> Lab {
         use std::str::FromStr;
-        let secret = other.identity.to_string();
+        let secret = other.identity.to_secret_string();
         let identity = Identity::from_str(secret.expose_secret()).expect("re-parse identity");
         Lab::build(tag, "sha1", identity)
     }

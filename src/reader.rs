@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use age::x25519::Identity;
+use crate::keys::Identity;
 
 use crate::crypt::{self, HeaderStanzas};
 use crate::manifest::{self, Manifest, ManifestError, ObjectFormat, TreeMismatch};
@@ -683,8 +683,8 @@ mod tests {
         // §5: fewer stanzas than lines, or more, is INVALID — and so is a
         // stanza of a type no line declares; a pre-recipient manifest and a
         // set with a member of an unrecognized type are outside the check.
-        use age::x25519::Identity;
-        let ids: Vec<Identity> = (0..3).map(|_| Identity::generate()).collect();
+        use crate::keys::Identity;
+        let ids: Vec<Identity> = (0..3).map(|_| Identity::generate_x25519()).collect();
         let text = format!(
             "format 2\nobjectformat sha1\nvault {}\ncounter 1\nseqfloor 1\nrecipient {}\nrecipient {}\n",
             "ab".repeat(16),

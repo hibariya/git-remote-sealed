@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use age::x25519::Recipient;
+use crate::keys::Recipient;
 
 use crate::crypt::{self, CryptError};
 use crate::manifest::{self, ManifestError, ObjectFormat};

@@ -13,8 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use age::x25519::Identity;
 use common::*;
+use sealed::keys::Identity;
 use sealed::manifest::{Manifest, ObjectFormat};
 use sealed::{crypt, pinstore};
 
@@ -33,7 +33,7 @@ impl Lab {
 
     fn with_remote_format(tag: &str, format: &str) -> Lab {
         let scratch = scratch(tag);
-        let identity = Identity::generate();
+        let identity = Identity::generate_x25519();
         let id_file = identity_file(&scratch, &identity);
         let remote = VaultRemote::init_with_format(scratch.join("vault.git"), format);
         Lab {
@@ -895,13 +895,13 @@ fn init_declares_this_devices_own_recipient_only() {
     // `enroll`ed afterwards, §9.1) — and every file is encrypted to exactly
     // that set: a stranger cannot decrypt.
     let lab = Lab::new("w-recipients");
-    let stranger = Identity::generate();
+    let stranger = Identity::generate_x25519();
     let stranger_file = lab.scratch.join("stranger.txt");
     fs::write(
         &stranger_file,
         format!(
             "{}\n",
-            age::secrecy::ExposeSecret::expose_secret(&stranger.to_string())
+            age::secrecy::ExposeSecret::expose_secret(&stranger.to_secret_string())
         ),
     )
     .expect("write");

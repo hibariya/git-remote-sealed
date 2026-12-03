@@ -22,7 +22,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use age::x25519::{Identity, Recipient};
+use crate::keys::{Identity, Recipient};
 
 use crate::srcrepo;
 use crate::vaultrepo::GitError;
@@ -221,7 +221,7 @@ pub fn parse_identity_file(text: &str) -> Result<Vec<Identity>, String> {
             continue;
         }
         let id = Identity::from_str(line)
-            .map_err(|e| format!("line is not an age X25519 secret key: {e}"))?;
+            .map_err(|e| format!("line is not an age secret key: {e}"))?;
         identities.push(id);
     }
     if identities.is_empty() {
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn identity_file_parsing_skips_comments_and_blanks() {
-        let id = Identity::generate();
+        let id = Identity::generate_x25519();
         use age::secrecy::ExposeSecret;
         let text = format!(
             "# created: today\n\
@@ -244,7 +244,7 @@ mod tests {
              # public key: {}\n\
              {}\n",
             id.to_public(),
-            id.to_string().expose_secret()
+            id.to_secret_string().expose_secret()
         );
         let parsed = parse_identity_file(&text).expect("parses");
         assert_eq!(parsed.len(), 1);
@@ -265,8 +265,8 @@ mod tests {
     fn upgrade_set_is_own_plus_legacy_deduplicated() {
         // §9.2: the set an upgrade records is own identities' recipients
         // plus the legacy list, each key once.
-        let own = Identity::generate();
-        let other = Identity::generate();
+        let own = Identity::generate_x25519();
+        let other = Identity::generate_x25519();
         let settings = Settings {
             git_dir: PathBuf::from("/nonexistent"),
             identity_path: PathBuf::from("/nonexistent/key.txt"),

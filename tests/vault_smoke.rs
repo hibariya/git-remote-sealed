@@ -9,8 +9,8 @@ mod common;
 
 use std::fs;
 
-use age::x25519::Identity;
 use common::{git, scratch};
+use sealed::keys::Identity;
 use sealed::manifest::{self, BundleRecord, Manifest, ObjectFormat};
 use sealed::names::{BundleName, NameClass};
 use sealed::{crypt, pinstore, sha256_hex};
@@ -49,7 +49,7 @@ fn sha1_vault_round_trip() {
         .expect("git produced a v2 bundle for a sha1 repo");
 
     // --- encrypt and lay out the vault directory by hand ---
-    let identity = Identity::generate();
+    let identity = Identity::generate_x25519();
     let recipient = identity.to_public();
     let ciphertext = crypt::encrypt(&[recipient], &bundle_bytes).expect("encrypt bundle");
     let bundle_digest = sha256_hex(&ciphertext);
