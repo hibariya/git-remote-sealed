@@ -691,7 +691,7 @@ pub fn check_version_rules(m: &Manifest, stanzas: Option<&HeaderStanzas>) -> Res
 
 /// §5: every non-grease stanza of a version 3 header carries a version 3
 /// type's tag. `None` (an unreadable header) fails too.
-fn check_stanza_rule(version: u64, stanzas: Option<&HeaderStanzas>) -> Result<(), ReadError> {
+pub fn check_stanza_rule(version: u64, stanzas: Option<&HeaderStanzas>) -> Result<(), ReadError> {
     let Some(stanzas) = stanzas else {
         return Err(ReadError::VersionViolation(format!(
             "the manifest's age header cannot be read, so it cannot be shown to meet version {version}'s rule"

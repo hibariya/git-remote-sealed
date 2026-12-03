@@ -33,8 +33,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, bail, ensure};
 use quint_connect::*;
+use sealed::crypt::HeaderStanzas;
+use sealed::keys::{Identity, PQ_TAG, X25519_TAG};
 use sealed::manifest::{BundleRecord, Manifest, ObjectFormat};
 use sealed::pinstore::{self, Pin, PinError, PinStore, WritePins};
+use sealed::reader;
 use serde::Deserialize;
 
 // --- the model's values, as the trace carries them ---
@@ -47,17 +50,21 @@ struct Gen {
     counter: u64,
     seqfloor: u64,
     bundles: BTreeMap<u64, BundleLine>,
-    /// Whom the manifest ciphertext is really encrypted to: the §5 pinned
-    /// pre-decrypt check reads only their types.
+    /// The `recipient` lines: §5's version rules and declared-vs-actual
+    /// check read them.
+    recipients: Vec<Key>,
+    /// Whom the manifest ciphertext is really encrypted to, as the header
+    /// shows it: stanzas counted by type.
     stanzas: Vec<Key>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
 struct Key {
+    holder: String,
     kind: KeyKind,
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "tag", content = "value")]
 enum KeyKind {
     Classic,
@@ -159,6 +166,40 @@ fn from_hex(s: &str) -> anyhow::Result<u64> {
     u64::from_str_radix(s, 16).map_err(|e| anyhow!("not a model id: {s:?}: {e}"))
 }
 
+/// One real recipient string per model key: generated once per holder and
+/// kind, so the same model key is the same line every time. An `Other` key
+/// is a line of a type no reader classifies (a plugin's).
+fn recipient_line(k: &Key) -> String {
+    use std::sync::{Mutex, OnceLock};
+    static KEYS: OnceLock<Mutex<BTreeMap<(String, KeyKind), String>>> = OnceLock::new();
+    let mut keys = KEYS
+        .get_or_init(Default::default)
+        .lock()
+        .expect("key table");
+    keys.entry((k.holder.clone(), k.kind))
+        .or_insert_with(|| match k.kind {
+            KeyKind::Classic => Identity::generate_x25519().to_public().to_string(),
+            KeyKind::PQ => Identity::generate_pq().to_public().to_string(),
+            KeyKind::Other => format!("age1yubikey1{}", k.holder.to_lowercase()),
+        })
+        .clone()
+}
+
+/// The header of the manifest ciphertext, as `crypt::header_stanzas` would
+/// read it: an X25519 stanza does not name its recipient, so by type only.
+fn header(g: &Gen) -> HeaderStanzas {
+    let mut h = HeaderStanzas::default();
+    for k in &g.stanzas {
+        let tag = match k.kind {
+            KeyKind::Classic => X25519_TAG,
+            KeyKind::PQ => PQ_TAG,
+            KeyKind::Other => "piv-p256",
+        };
+        *h.by_type.entry(tag.to_owned()).or_insert(0) += 1;
+    }
+    h
+}
+
 fn manifest(g: &Gen) -> Manifest {
     Manifest {
         format: g.format,
@@ -166,7 +207,7 @@ fn manifest(g: &Gen) -> Manifest {
         vault_id: vault_hex(g.vault),
         counter: g.counter,
         seqfloor: g.seqfloor,
-        recipients: Default::default(),
+        recipients: g.recipients.iter().map(recipient_line).collect(),
         bundles: g
             .bundles
             .iter()
@@ -198,6 +239,18 @@ fn model_pin(pin: &Pin) -> anyhow::Result<ModelPin> {
         confirmed: ids(&pin.sequence_memory)?,
         pending: ids(&pin.pending)?,
     })
+}
+
+/// A generation a device writes passes what every reader checks of it.
+fn written_passes(dev: &str, id: u64, g: &Gen) -> Result {
+    let (m, h) = (manifest(g), header(g));
+    let rules = reader::check_version_rules(&m, Some(&h));
+    let declared = reader::check_declared_recipients(&m, Some(&h));
+    ensure!(
+        rules.is_ok() && declared.is_ok(),
+        "{dev} wrote {id}: the code's version rules said {rules:?}, its declared check {declared:?}"
+    );
+    Ok(())
 }
 
 /// The model's name for a refusal the code reports.
@@ -342,17 +395,47 @@ impl<I: Instance> PinDriver<I> {
                 "{dev} reading {served_id} via {url}: the pin says version 3 and the stanzas are not all post-quantum, \
                  so the code refuses before decrypting; the model said {result:?}"
             );
+            ensure!(
+                reader::check_stanza_rule(3, Some(&header(&served))).is_err(),
+                "{dev} reading {served_id}: the code's stanza rule passed {:?}",
+                served.stanzas
+            );
             return Ok(());
         }
-        // The version rules and the declared-vs-actual check run after the
-        // battery: the pin layer must have accepted, and nothing is saved.
-        if let ReadResult::ReadErr(Reason::VersionViolation | Reason::RecipientMismatch) = result {
-            return match self.battery(&dev, &url, served_id, &served)? {
-                Ok(_) => Ok(()),
-                Err(got) => bail!(
-                    "{dev} reading {served_id}: the model passed the battery and refused with {result:?}, the code's battery said {got:?}"
+        // §5's version rules run after the battery on every read, a repair's
+        // included; the declared-vs-actual check too, except for a repair.
+        // So: a refusal by either must be the real function's refusal (the
+        // battery having passed, nothing saved), and a read that passed must
+        // pass the real version rules.
+        let m = manifest(&served);
+        let h = header(&served);
+        let rules = reader::check_version_rules(&m, Some(&h));
+        if let ReadResult::ReadErr(want @ (Reason::VersionViolation | Reason::RecipientMismatch)) =
+            result
+        {
+            if let Err(got) = self.battery(&dev, &url, served_id, &served)? {
+                bail!(
+                    "{dev} reading {served_id}: the model passed the battery and refused with {want:?}, the code's battery said {got:?}"
+                );
+            }
+            let declared = reader::check_declared_recipients(&m, Some(&h));
+            return match (want, rules.is_err(), declared.is_err()) {
+                (Reason::VersionViolation, true, _) | (Reason::RecipientMismatch, false, true) => {
+                    Ok(())
+                }
+                _ => bail!(
+                    "{dev} reading {served_id}: model {want:?}, code version rules {rules:?}, declared check {declared:?} \
+                     (lines {:?}, stanzas {:?})",
+                    served.recipients,
+                    served.stanzas
                 ),
             };
+        }
+        if let ReadResult::ReadOk = result {
+            ensure!(
+                rules.is_ok(),
+                "{dev} reading {served_id}: the model accepted, the code's version rules said {rules:?}"
+            );
         }
         match (self.battery(&dev, &url, served_id, &served)?, result) {
             (Ok(Passed { next, .. }), ReadResult::ReadOk) => {
@@ -381,6 +464,7 @@ impl<I: Instance> PinDriver<I> {
         written: Gen,
     ) -> Result {
         self.store(&dev)?.check_empty_at(&url)?;
+        written_passes(&dev, written_id, &written)?;
         self.vaults.insert(written.vault);
         self.in_flight.insert(
             dev,
@@ -408,6 +492,12 @@ impl<I: Instance> PinDriver<I> {
         written: Gen,
     ) -> Result {
         self.vaults.insert(served.vault);
+        written_passes(&dev, written_id, &written)?;
+        let rules = reader::check_version_rules(&manifest(&served), Some(&header(&served)));
+        ensure!(
+            rules.is_ok(),
+            "{dev} writing on {served_id}: the model read it, the code's version rules said {rules:?}"
+        );
         let Passed { prev, next, m } = match self.battery(&dev, &url, served_id, &served)? {
             Ok(passed) => passed,
             Err(r) => bail!(
@@ -731,6 +821,12 @@ scenario!(
     PqScenario,
     "pq_test",
     "aliasUrlForgeryRefusedByFormatCheckTest"
+);
+scenario!(
+    mixed_stanza_forgery_refused,
+    PqScenario,
+    "pq_test",
+    "mixedStanzaForgeryRefusedTest"
 );
 
 /// The hostile host: replays, forks, empties, rejects — where the pin rules
