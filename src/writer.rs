@@ -211,7 +211,8 @@ impl fmt::Display for WriteError {
             WriteError::LowerVersion { from, to } => write!(
                 f,
                 "this vault is version {from}; these keys would make it version {to}, and a vault never goes back to a lower version \
-                 (readers refuse it as a downgrade). To go back, push to a new vault"
+                 (readers refuse it as a downgrade). To go back, push to a new vault from an identity file \
+                 that holds only the classic key (one with a post-quantum key starts a new vault at version 3)"
             ),
             WriteError::VaultChangedSincePlan => write!(
                 f,

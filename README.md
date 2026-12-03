@@ -89,7 +89,8 @@ today could read it then. To move a vault:
 This device's own key is added for you. A device or key not in the list
 can no longer read the vault, so check the plan. The vault is now
 format version 3; 0.3.x cannot read it. There is no way back: a
-classic-only vault is a new vault.
+classic-only vault is a new vault, pushed with an identity file that
+holds only the classic key.
 
 Once every vault you use is version 3, delete the classic key line from
 your identity file. `info` reminds you. Until then, a fresh clone or a
