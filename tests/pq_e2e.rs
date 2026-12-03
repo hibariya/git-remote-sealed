@@ -837,3 +837,44 @@ fn a_device_with_only_a_post_quantum_key_meets_a_classic_vault() {
     assert!(err.contains("move the vault to post-quantum keys"), "{err}");
     assert!(!err.contains("enroll"), "{err}");
 }
+
+#[test]
+fn a_version_2_vault_never_carries_a_post_quantum_stanza() {
+    // §5, "in both directions": a version 2 header with a post-quantum
+    // stanza is INVALID, even with no line naming the key. (Writing one
+    // needs the victim's post-quantum recipient, a write capability per
+    // §10, but `info` would show "version 2, classic" for it.)
+    let scratch = scratch("pq-v2-pq-stanza");
+    let classic = Identity::generate_x25519();
+    let id = identities_file(&scratch, "a.txt", &[&classic]);
+    let remote = VaultRemote::init(scratch.join("vault.git"));
+    let src = SourceRepo::init_on(scratch.join("a"), "sha1", "main");
+    src.add_remote("origin", &remote.sealed_url());
+    src.commit_file("note.md", "one\n", "first");
+    assert_ok(
+        &sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id, &[]),
+        "classic init",
+    );
+    let real = remote.manifest("main", &classic);
+    let victim = Identity::generate_pq();
+    forge_on(
+        &remote,
+        &src,
+        &real,
+        2,
+        &[victim.to_public()],
+        &[],
+        &scratch,
+    );
+    let pq_only = identities_file(&scratch, "b.txt", &[&victim]);
+    let out = sealed_git(
+        &scratch,
+        &["clone", "-q", &remote.sealed_url(), "b"],
+        &pq_only,
+        &[],
+    );
+    assert!(!out.status.success(), "refused");
+    let err = stderr_of(&out);
+    assert!(err.contains("invalid vault"), "{err}");
+    assert!(err.contains("needs another version"), "{err}");
+}
