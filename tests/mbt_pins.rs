@@ -43,9 +43,26 @@ use serde::Deserialize;
 #[derive(Deserialize, Debug, Clone)]
 struct Gen {
     vault: u64,
+    format: u64,
     counter: u64,
     seqfloor: u64,
     bundles: BTreeMap<u64, BundleLine>,
+    /// Whom the manifest ciphertext is really encrypted to: the §5 pinned
+    /// pre-decrypt check reads only their types.
+    stanzas: Vec<Key>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+struct Key {
+    kind: KeyKind,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(tag = "tag", content = "value")]
+enum KeyKind {
+    Classic,
+    PQ,
+    Other,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -73,6 +90,13 @@ enum Reason {
     NothingToDo,
     EmptyVault,
     EmptySet,
+    FormatRegression,
+    /// §5's version rules: outside the pin layer, but the pinned check
+    /// before decrypting reads the format the pin records (`bound_format`).
+    VersionViolation,
+    /// §5's declared-vs-actual check: after the battery, outside the pin
+    /// layer.
+    RecipientMismatch,
 }
 
 #[derive(Deserialize, Debug)]
@@ -94,6 +118,7 @@ enum Verdict {
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 struct ModelPin {
     vault: u64,
+    format: u64,
     counter: u64,
     digest: u64,
     seqfloor: u64,
@@ -136,7 +161,7 @@ fn from_hex(s: &str) -> anyhow::Result<u64> {
 
 fn manifest(g: &Gen) -> Manifest {
     Manifest {
-        format: 2,
+        format: g.format,
         object_format: ObjectFormat::Sha1,
         vault_id: vault_hex(g.vault),
         counter: g.counter,
@@ -166,6 +191,7 @@ fn model_pin(pin: &Pin) -> anyhow::Result<ModelPin> {
     };
     Ok(ModelPin {
         vault: from_hex(&pin.vault_id)?,
+        format: pin.format,
         counter: pin.counter,
         digest: from_hex(&pin.manifest_digest)?,
         seqfloor: pin.seqfloor,
@@ -180,6 +206,7 @@ fn reason(e: &PinError) -> anyhow::Result<Reason> {
         PinError::VaultMismatch { .. } => Reason::VaultMismatch,
         PinError::Rollback { .. } => Reason::Rollback,
         PinError::Twin { .. } => Reason::Twin,
+        PinError::FormatRegression { .. } => Reason::FormatRegression,
         PinError::SeqfloorRegression { .. } => Reason::SeqfloorRegression,
         PinError::SequenceRebound { .. } => Reason::SequenceRebound,
         PinError::EmptyVaultWithPin => Reason::EmptyWithPin,
@@ -303,6 +330,30 @@ impl<I: Instance> PinDriver<I> {
         applied: bool,
     ) -> Result {
         self.vaults.insert(served.vault);
+        // §5: before decrypting, a URL bound to a version 3 pin refuses a
+        // manifest with any stanza that is not post-quantum. The code learns
+        // that version through `bound_format`; the model must agree.
+        let pinned_refusal = self.store(&dev)?.bound_format(&url)? == Some(3)
+            && served.stanzas.iter().any(|k| k.kind != KeyKind::PQ);
+        let want_version = matches!(result, ReadResult::ReadErr(Reason::VersionViolation));
+        if pinned_refusal {
+            ensure!(
+                want_version,
+                "{dev} reading {served_id} via {url}: the pin says version 3 and the stanzas are not all post-quantum, \
+                 so the code refuses before decrypting; the model said {result:?}"
+            );
+            return Ok(());
+        }
+        // The version rules and the declared-vs-actual check run after the
+        // battery: the pin layer must have accepted, and nothing is saved.
+        if let ReadResult::ReadErr(Reason::VersionViolation | Reason::RecipientMismatch) = result {
+            return match self.battery(&dev, &url, served_id, &served)? {
+                Ok(_) => Ok(()),
+                Err(got) => bail!(
+                    "{dev} reading {served_id}: the model passed the battery and refused with {result:?}, the code's battery said {got:?}"
+                ),
+            };
+        }
         match (self.battery(&dev, &url, served_id, &served)?, result) {
             (Ok(Passed { next, .. }), ReadResult::ReadOk) => {
                 if applied {
@@ -538,6 +589,24 @@ impl Instance for Attacks {
     const CALL: Path = &["attacks_test::protocol::ghost", "call"];
 }
 
+struct Pq;
+
+impl Instance for Pq {
+    const DEVICES: &'static [&'static str] = &["A", "B"];
+    const URLS: &'static [&'static str] = &["ssh", "https"];
+    const STATE: Path = &["protocol_pq::protocol::devices"];
+    const CALL: Path = &["protocol_pq::protocol::ghost", "call"];
+}
+
+struct PqScenario;
+
+impl Instance for PqScenario {
+    const DEVICES: &'static [&'static str] = &["A", "B"];
+    const URLS: &'static [&'static str] = &["ssh", "https"];
+    const STATE: Path = &["pq_test::protocol::devices"];
+    const CALL: Path = &["pq_test::protocol::ghost", "call"];
+}
+
 struct HonestScenario;
 
 impl Instance for HonestScenario {
@@ -622,6 +691,48 @@ scenario!(
     "compactionLosesToConcurrentPushTest"
 );
 
+// Format version 3. Random traces seldom serve a forged version 2 vault
+// through a URL not bound yet, the one read only the §7.4 format check
+// refuses (spec/README.md, finding 6); these scenarios always do.
+// (`setChangesKeepTheVersionTest` is left out: it ends in a disabled
+// action, so it has no trace to replay.)
+scenario!(
+    rekey_moves_the_vault_to_version_3,
+    PqScenario,
+    "pq_test",
+    "rekeyMovesTheVaultToVersion3Test"
+);
+scenario!(
+    pinned_at_version_3_refuses_forgeries,
+    PqScenario,
+    "pq_test",
+    "pinnedAtVersion3RefusesForgeriesTest"
+);
+scenario!(
+    first_contact_with_classic_key_accepts_forgery,
+    PqScenario,
+    "pq_test",
+    "firstContactWithClassicKeyAcceptsForgeryTest"
+);
+scenario!(
+    without_classic_key_first_contact_refuses_forgery,
+    PqScenario,
+    "pq_test",
+    "withoutClassicKeyFirstContactRefusesForgeryTest"
+);
+scenario!(
+    stale_classic_writer_fork_refused,
+    PqScenario,
+    "pq_test",
+    "staleClassicWriterForkRefusedTest"
+);
+scenario!(
+    alias_url_forgery_refused_by_format_check,
+    PqScenario,
+    "pq_test",
+    "aliasUrlForgeryRefusedByFormatCheckTest"
+);
+
 /// The hostile host: replays, forks, empties, rejects — where the pin rules
 /// do their work.
 #[quint_run(
@@ -644,4 +755,17 @@ fn pins_follow_the_model_under_a_malicious_host() -> impl Driver {
 #[ignore = "needs quint on PATH; run with --ignored"]
 fn pins_follow_the_model_under_an_honest_host() -> impl Driver {
     PinDriver::<Honest>::new()
+}
+
+/// Format version 3 (FORMAT.md §5, §9.3): keygen, rekey, repair, leaked
+/// classic keys and a forger. The format line moves through the pins here.
+#[quint_run(
+    spec = "spec/protocol.qnt",
+    main = "protocol_pq",
+    max_samples = 300,
+    max_steps = 30
+)]
+#[ignore = "needs quint on PATH; run with --ignored"]
+fn pins_follow_the_model_through_format_version_3() -> impl Driver {
+    PinDriver::<Pq>::new()
 }

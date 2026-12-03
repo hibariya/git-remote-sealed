@@ -627,12 +627,14 @@ quint test protocol_test.qnt --main=pqNoFormat_test  --match="$M"   # aliasUrlFo
 Not covered for version 3: bytes, grease stanzas, unknown tags (only `Other`
 recipient lines), age labels, and the classic-key reminder. Stanzas are matched
 by kind and count, as the code can: an X25519 stanza does not name its recipient.
-`tests/mbt_pins.rs` runs with `PQ_MODE = "off"` only, until the code exists.
+`tests/mbt_pins.rs` replays `protocol_pq` and six `pq_test` scenarios too: the
+pins' `format`, and the pinned check through `PinStore::bound_format`.
 
 ### What it does NOT cover
 
-- Grammars, bytes, names, chunking, the `sealed-format` hint, `format` /
-  `objectformat` (constants here), and the §6.7 file-set check. A tampered file set is
+- Grammars, bytes, names, chunking, the `sealed-format` hint, `objectformat` (a
+  constant here), and the §6.7 file-set check. `format` is modelled only with
+  `PQ_MODE` on. A tampered file set is
   refused before anything is applied, so it cannot change state in this abstraction.
   `protocol_core.qnt`'s P1 checks the acceptance predicate itself.
 - Without `PQ_MODE`, the declared-vs-actual stanza check and `compact --repair`.
@@ -662,7 +664,8 @@ protocol.qnt  battery / advance / promoted / stillPending /
               startCompact / compactWrite / newSet           ↔ src/compact.rs
               forget                                         ↔ src/pinstore.rs (forget_url)
               versionOk / declaredMatches / offeredKeys /
-              keygen / Replace / Repair                      ↔ FORMAT.md §5, §9.3 (code: issue #1, not written yet)
+              keygen / Replace / Repair                      ↔ src/reader.rs (check_stanza_rule, check_version_rules),
+                                                               src/compact.rs (replacement), src/keygen.rs
               rules                                          ↔ docs/FORMAT.md §4–§9, docs/DESIGN-NOTES.md
 ```
 
@@ -688,14 +691,23 @@ through a driver, step by step.
   and `compact.rs` call. It fails when the code decides differently (another
   refusal, another number), and after every step it compares each device's URL
   bindings and pins with the model's `devices`.
-- **What it covers.** 300 malicious-host and 100 honest-host random traces of 30
-  steps, plus eleven scripted scenarios from `protocol_test.qnt` (the forks,
-  rollbacks, twins and the rejected-push trace), which reach refusals random
-  traces rarely build.
+- **What it covers.** 300 malicious-host, 100 honest-host and 300 `protocol_pq`
+  random traces of 30 steps, plus seventeen scripted scenarios from
+  `protocol_test.qnt` (the forks, rollbacks, twins, the rejected-push trace, and
+  six version 3 forgeries), which reach refusals random traces rarely build.
+- **Version 3.** The version rules and the declared-vs-actual check run outside
+  the pin layer. For those refusals the driver checks only that the battery
+  passed and nothing was saved. The pinned check before decrypting reads the pin
+  through `PinStore::bound_format`, so the driver asks that function whether the
+  read must be refused, and the model must agree.
 - **Evidence that it bites.** Putting the 0.3.1 rejection behaviour back into
   `WritePins::on_reject` fails the random run within seconds and
   `rejected_push_keeps_its_confirmation` deterministically; skipping the
-  PENDING save in `before_push` fails the random run too.
+  PENDING save in `before_push` fails the random run too. Removing the §7.4
+  format check fails `alias_url_forgery_refused_by_format_check` (300
+  `protocol_pq` traces did not catch it). Making `bound_format` return nothing
+  fails `pinned_at_version_3_refuses_forgeries` and
+  `stale_classic_writer_fork_refused`.
 - **What it does not cover.** Everything outside the pin layer — git, bundles,
   the host, and the writers' glue that calls `WritePins` — comes from the model as
   input. Keeping that glue thin is the point of `WritePins`.
