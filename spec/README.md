@@ -549,9 +549,11 @@ behave as before. With `"on"`, five things are added:
 - **Set changes.** `startCompact` also takes `Replace` (§9.3: the user names every
   key, one kind, never a lower version, own key included) and `Repair`.
 - **The forger.** `leak` makes a device's classic key breakable. `forge` (malicious
-  host only) writes a generation encrypted to leaked keys, with any version and
-  any declared lines, a fresh `-full` bundle, and a counter above every other. It
-  knows the vault identity and refs: an over-approximation.
+  host only) writes a generation encrypted to at least one leaked key, maybe with its
+  own post-quantum key beside them (age will not write that mix, but a forger writes
+  bytes), with any version and any declared lines, a fresh `-full` bundle, and a
+  counter above every other. It knows the vault identity and refs: an
+  over-approximation.
 - **Reader rules,** in `inspect`: the pinned pre-decrypt check (only PQ identities
   offered, stanzas must be PQ), the version rules after decrypting, the §7.4 format
   check in the battery, and the declared-vs-actual count check. Repair skips only
@@ -582,9 +584,9 @@ protocol_pq         [ok]
 ```
 
 Witnesses on `protocol_pq` (traces out of 5000): `w_keygen` 5000, `w_classicDropped`
-4992, `w_v3Init` 4516, `w_rekeyed` 4, `w_v3Accepted` 1924, `w_forged` 4629,
-`w_versionRefused` 1634, `w_formatRegressionRefused` 5, `w_mismatchRefused` 13,
-`w_forgeryAtLimit` 62, `w_repairedForgery` 11. Rekeying needs keygen on every named
+5000, `w_v3Init` 4501, `w_rekeyed` 4, `w_v3Accepted` 1915, `w_forged` 4668,
+`w_mixedForged` 3670, `w_versionRefused` 1680, `w_formatRegressionRefused` 6,
+`w_mismatchRefused` 9, `w_forgeryAtLimit` 35, `w_repairedForgery` 4. Rekeying needs keygen on every named
 device first, so random runs rarely reach it; `rekeyMovesTheVaultToVersion3Test`
 covers it.
 
@@ -596,7 +598,18 @@ Controls (`protocol_controls.qnt`, same bounds):
 | `ctl_pqRepairThroughVersion` | 5e: repair reads through a version-rule violation | violates `inv_noGenuineV3ToAttacker` |
 | `ctl_pqNoPinnedOrFormat` | both the pinned pre-decrypt check and the format check | violates `inv_forgeryOnlyAtTheLimit` and `inv_noDowngradeAccepted` |
 | `ctl_pqNoPinnedCheck` | the pinned pre-decrypt check only | **holds** (probe) |
-| `ctl_pqNoFormatCheck` | the format check only | violates `inv_forgeryOnlyAtTheLimit` and `inv_noDowngradeAccepted` |
+| `ctl_pqNoFormatCheck` | the format check only | violates `inv_forgeryOnlyAtTheLimit` and `inv_noDowngradeAccepted` (at 15,000 samples; 5,000 found nothing once the forger could also add its own key) |
+| `ctl_pqAnyStanza` | the stanza rule as "some stanza is post-quantum", not "every stanza" | violates `inv_noGenuineV3ToAttacker` |
+
+**Finding 7: "every stanza" matters because of repair.** A forger adds its own
+post-quantum stanza beside a broken classic one and declares only its own key at
+version 3. With "some stanza", a read still refuses it, by the declared-vs-actual
+check (a classic stanza with no classic line). A repair skips that check, accepts
+it through a URL not bound yet, and rewrites the vault to the forger's key.
+`mixedStanzaForgeryRefusedTest` shows the refusal; `anyStanzaRepairLaundersTheMixedForgeryTest`
+(`pqAnyStanza_test`) shows the laundering. A design review on 2026-12-04 found
+that the model could not tell the two rules apart before `forge` could add the
+forger's own key.
 
 **Finding 6: the format check does the work; the pinned pre-decrypt check is
 defence in depth.** The pre-decrypt check knows the version only through the URL's
@@ -613,20 +626,25 @@ forger's bytes are never parsed. The model cannot show that benefit.
 Scenario tests (`pq_test`, plus one per control):
 
 ```
-M='^(rekey|pinned|firstContact|withoutClassic|staleClassic|setChanges|aliasUrl|linesOnly|repairThrough).*Test$'
+M='^(rekey|pinned|firstContact|withoutClassic|staleClassic|setChanges|aliasUrl|mixedStanza|linesOnly|repairThrough|anyStanza).*Test$'
 quint test protocol_test.qnt --main=pq_test          --match="$M"
     rekeyMovesTheVaultToVersion3Test, pinnedAtVersion3RefusesForgeriesTest,
     firstContactWithClassicKeyAcceptsForgeryTest,
     withoutClassicKeyFirstContactRefusesForgeryTest, staleClassicWriterForkRefusedTest,
-    aliasUrlForgeryRefusedByFormatCheckTest, setChangesKeepTheVersionTest
+    aliasUrlForgeryRefusedByFormatCheckTest, mixedStanzaForgeryRefusedTest,
+    setChangesKeepTheVersionTest
 quint test protocol_test.qnt --main=pqLinesOnly_test --match="$M"   # linesOnlyAcceptsTheForgeryTest
 quint test protocol_test.qnt --main=pqRepair_test    --match="$M"   # repairThroughVersionLaundersTheForgeryTest
 quint test protocol_test.qnt --main=pqNoFormat_test  --match="$M"   # aliasUrlForgeryAcceptedWithoutFormatCheckTest
+quint test protocol_test.qnt --main=pqAnyStanza_test --match="$M"   # anyStanzaRepairLaundersTheMixedForgeryTest
 ```
 
 Not covered for version 3: bytes, grease stanzas, unknown tags (only `Other`
 recipient lines), age labels, and the classic-key reminder. Stanzas are matched
 by kind and count, as the code can: an X25519 stanza does not name its recipient.
+`declaredMatches` has no pre-recipient exemption (the code has one): no step
+writes or forges a generation with no `recipient` lines, so a forged pre-recipient
+manifest is not modelled.
 `tests/mbt_pins.rs` replays `protocol_pq` and six `pq_test` scenarios too: the
 pins' `format`, and the pinned check through `PinStore::bound_format`.
 

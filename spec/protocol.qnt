@@ -276,6 +276,13 @@ module protocol {
   pure def countKind(ks: Set[Key], k: KeyKind): int = ks.filter(x => x.kind == k).size()
 
   // §5: the version rules on a decrypted manifest and its ciphertext's header.
+  // §5's stanza rule: EVERY stanza of a version 3 header is post-quantum. The
+  // "anyStanza" control weakens it to "some stanza", the shape a forger exploits by
+  // adding its own post-quantum stanza beside a broken classic one.
+  pure def stanzaRuleHolds(g: Gen, mode: str): bool =
+    if (mode == "anyStanza") g.stanzas.exists(k => k.kind == PQ)
+    else g.stanzas.forall(k => k.kind == PQ)
+
   pure def versionOk(g: Gen, mode: str): bool =
     if (mode == "noStanzaRule")
       // The first proposal: a vault is post-quantum when a line says so.
@@ -284,7 +291,7 @@ module protocol {
     else if (g.format == 3) and {
       g.recipients != Set(),                         // never pre-recipient
       g.recipients.forall(k => k.kind == PQ),        // only listed version-3 types
-      g.stanzas.forall(k => k.kind == PQ),           // every stanza post-quantum
+      stanzaRuleHolds(g, mode),                      // every stanza post-quantum
     }
     else if (g.format == 2) g.recipients.forall(k => k.kind != PQ)
     else false
@@ -408,7 +415,7 @@ module protocol {
       val knownFormat = if (bound and not(throughVersion)) formatOf(pinFor(d, url, d.bindings.get(url))) else 0
       val pinnedCheck = not(Set("noPinnedCheck", "noPinnedOrFormat", "noStanzaRule").contains(PQ_MODE))
       val offered = offeredKeys(dev, d.keys, knownFormat, PQ_MODE)
-      if (pinnedCheck and knownFormat == 3 and not(g.stanzas.forall(k => k.kind == PQ))) IRefused(VersionViolation)
+      if (pinnedCheck and knownFormat == 3 and not(stanzaRuleHolds(g, PQ_MODE))) IRefused(VersionViolation)
       else if (g.stanzas.intersect(offered) == Set()) IRefused(CannotDecrypt)
       else if (bound and d.bindings.get(url) != g.vault) IRefused(VaultMismatch)
       else {
@@ -920,7 +927,9 @@ module protocol {
   }
 
   // The forger, acting as (or through) a malicious host: a generation built on what it
-  // knows of `t`, encrypted to leaked classic keys `s`, declaring version `f` and any
+  // knows of `t`, encrypted to `s` — at least one leaked classic key, and maybe its own
+  // post-quantum key beside them (age refuses to mix them; a forger writes bytes) —
+  // declaring version `f` and any
   // `recipient` lines `decl` it likes, with a fresh `-full` bundle, published as the tip.
   // The vault identity and the refs are an over-approximation: a forger who could open
   // an older generation knows both.
@@ -938,8 +947,8 @@ module protocol {
       PQ_MODE != "off",
       not(HONEST_HOST),
       host.gens.has(t),
-      s != Set(),
-      s.subseteq(host.leaked),
+      s.intersect(host.leaked) != Set(),
+      s.subseteq(host.leaked.union(Set(ATTACKER_PQ))),
       host' = { ...host, gens: host.gens.put(newId, gen), tip: newId },
       devices' = devices,
       objs' = { ...objs, bundles: objs.bundles.put(digest,
@@ -978,7 +987,9 @@ module protocol {
     nondet change = Set(Keep, Enroll(other), Revoke(other), Replace({ devs: devs, kind: kind }), Repair).oneOf()
     nondet t = host.gens.keys().union(Set(0)).oneOf()
     nondet f = Set(2, 3).oneOf()
-    nondet s = host.leaked.powerset().oneOf()
+    nondet leakedPart = host.leaked.powerset().oneOf()
+    nondet ownPq = Set(true, false).oneOf()
+    val s = if (ownPq) leakedPart.union(Set(ATTACKER_PQ)) else leakedPart
     nondet decl = Set(s, s.union(Set(ATTACKER_PQ)), s.union(Set(ATTACKER_OTHER)),
                       s.union(Set({ holder: other, kind: Classic })),
                       Set(ATTACKER_PQ), Set(ATTACKER_PQ, ATTACKER_OTHER)).oneOf()
@@ -1057,6 +1068,10 @@ module protocol {
     | Accepted(x) => host.gens.get(x.gen).format == 3 | _ => false }
   val w_leaked: bool = host.leaked != Set()
   val w_forged: bool = match ghost.lastEvent { | ForgedTip(_) => true | _ => false }
+  val w_mixedForged: bool = match ghost.lastEvent {
+    | ForgedTip(x) => host.gens.get(x.tip).stanzas.contains(ATTACKER_PQ)
+    | _ => false
+  }
   val w_versionRefused: bool = isRefused(ghost.lastEvent, VersionViolation)
   val w_formatRegressionRefused: bool = isRefused(ghost.lastEvent, FormatRegression)
   val w_mismatchRefused: bool = isRefused(ghost.lastEvent, RecipientMismatch)
