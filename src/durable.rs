@@ -75,6 +75,42 @@ pub(crate) fn write_file_with_sync(
     sync(&directory)
 }
 
+/// As `write_file`, for a file holding a secret key: the result is
+/// readable by its owner only (mode 0600), and so is the temporary file
+/// from the moment it exists. The parent directory must exist (as for
+/// `age-keygen -o`): a typo in the path should not make directories.
+pub(crate) fn write_secret_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("path has no file name"))?;
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = dir.join(tmp_name);
+    // A leftover from a crash may have another mode; `create_new` below
+    // sets the mode only on a file it creates.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    sync_dir(dir)
+}
+
 /// Remove a file and sync its directory entry. Absence is not an error.
 pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
