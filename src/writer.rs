@@ -107,6 +107,9 @@ pub enum WriteError {
     /// The rekey ADR: the writer's own key of the new type is always in
     /// the new set, and `rekey` never makes one.
     NoOwnKeyOfKind(Kind),
+    /// §9.3: the vault read for this attempt is not the one the user's
+    /// confirmed plan was made from (another device wrote in between).
+    VaultChangedSincePlan,
     /// §8/§9.1: the recipient set of a written generation must be non-empty.
     EmptyRecipientSet,
     /// §9.1: removing this device's own recipient needs explicit
@@ -209,6 +212,11 @@ impl fmt::Display for WriteError {
                 f,
                 "this vault is version {from}; these keys would make it version {to}, and a vault never goes back to a lower version \
                  (readers refuse it as a downgrade). To go back, push to a new vault"
+            ),
+            WriteError::VaultChangedSincePlan => write!(
+                f,
+                "the vault changed since the plan was made (another device wrote to it); nothing written. \
+                 Run `git-remote-sealed rekey` again to see the new plan"
             ),
             WriteError::NoOwnKeyOfKind(kind) => write!(
                 f,

@@ -809,7 +809,7 @@ fn rekey(args: &[String], yes: bool, out: &mut dyn Write) -> Result<(), CliError
         &cfg,
         &SetChange::Replace {
             keys: keys.clone(),
-            yes: false,
+            confirmed: None,
         },
     )? {
         Compaction::Planned(plan) => plan,
@@ -829,7 +829,8 @@ fn rekey(args: &[String], yes: bool, out: &mut dyn Write) -> Result<(), CliError
         return emit(out, "Nothing written. Run again with --yes to do it.\n");
     }
     drop(vault);
-    change_set(remote, SetChange::Replace { keys, yes: true }, out)?;
+    let confirmed = Some(plan);
+    change_set(remote, SetChange::Replace { keys, confirmed }, out)?;
     classic_reminder(&settings);
     Ok(())
 }

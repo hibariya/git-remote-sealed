@@ -83,9 +83,15 @@ pub enum SetChange {
     Revoke { key: String, yes: bool },
     /// §9.3 (`rekey`): the whole set, named by the user, plus this
     /// device's own key of that type (the rekey ADR). Its type decides the
-    /// version. Without `yes` nothing is written: the result is the
-    /// `Plan`, which says what would change.
-    Replace { keys: Vec<Recipient>, yes: bool },
+    /// version. With `confirmed: None` nothing is written: the result is
+    /// the `Plan`, which says what would change. With the plan the user saw,
+    /// the write proceeds only while every attempt computes that same plan:
+    /// a retry that meets a vault another device changed stops, so no key
+    /// leaves the vault without the plan having named it.
+    Replace {
+        keys: Vec<Recipient>,
+        confirmed: Option<Plan>,
+    },
 }
 
 /// What a §9.3 replacement would do: shown before anything is written.
@@ -153,16 +159,21 @@ pub fn compact(
         };
         let declared: BTreeSet<String> = recipients.iter().map(ToString::to_string).collect();
         let m = p.manifest();
-        if let SetChange::Replace { yes: false, .. } = change {
+        if let SetChange::Replace { confirmed, .. } = change {
             // §9.3: show the set by fingerprint before recording it. Nothing
             // was applied or pinned: this read was listing-only.
-            return Ok(Compaction::Planned(Plan {
+            let plan = Plan {
                 from_version: m.format,
                 to_version: format,
                 old: m.recipients.clone(),
-                new: declared,
+                new: declared.clone(),
                 old_count: p.manifest_stanzas().map(|h| h.total()),
-            }));
+            };
+            match confirmed {
+                None => return Ok(Compaction::Planned(plan)),
+                Some(shown) if *shown != plan => return Err(WriteError::VaultChangedSincePlan),
+                Some(_) => {}
+            }
         }
         if local_format != m.object_format.as_str() {
             return Err(WriteError::ObjectFormatMismatch {
