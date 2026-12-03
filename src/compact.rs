@@ -42,7 +42,6 @@ use crate::writer::{
     self, build_commit, preserved_entries, LegacyCheck, WriteError, WriterConfig, MAX_ATTEMPTS,
     MAX_INDETERMINATE_ATTEMPTS,
 };
-use crate::FORMAT_VERSION;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactReport {
@@ -132,7 +131,7 @@ pub fn compact(
         // Applying persists the read's pin (every listed bundle is now
         // applied) and asserts every manifest sha exists locally (§6.6) —
         // §9's precondition.
-        reader::apply(vault, source_git_dir, identities, &p)?;
+        reader::apply(vault, source_git_dir, &p)?;
         let tip = p.tree().commit.clone();
         let branch = p.tree().branch.clone();
 
@@ -142,7 +141,8 @@ pub fn compact(
             .filter(|c| *c <= MAX_COUNTER)
             .ok_or(WriteError::CounterExhausted)?;
         let mut manifest = Manifest {
-            format: FORMAT_VERSION,
+            // §9.1: a set change keeps the version.
+            format: m.format,
             object_format: m.object_format,
             vault_id: m.vault_id.clone(),
             counter,

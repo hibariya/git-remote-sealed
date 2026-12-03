@@ -10,14 +10,14 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use crate::keys::Identity;
+use crate::keys::{Identity, Kind, Recipient};
 
 use crate::crypt::{self, HeaderStanzas};
 use crate::manifest::{self, Manifest, ManifestError, ObjectFormat, TreeMismatch};
 use crate::names::{self, NameClass};
 use crate::pinstore::{self, PinError};
 use crate::vaultrepo::{self, GitError, VaultRepo, VaultTree};
-use crate::{sha256_hex, HashingWriter, FORMAT_VERSION};
+use crate::{sha256_hex, HashingWriter, FORMAT_VERSIONS};
 
 /// §6.6: what the reader reports — exactly the manifest's refs and HEAD
 /// symref, never the bundles' embedded ref claims (§4.3: those are
@@ -53,11 +53,25 @@ pub enum ReadError {
     /// malformed, matching §7.1's no-leading-zeros rule for the manifest.)
     MalformedHint(String),
     /// §3: refuse versions we do not support — the hint MAY fast-fail the
-    /// operation. It never *selects* semantics: had the hint lied low, the
-    /// manifest's own `format` line (the sole authority) would still refuse,
-    /// and hint/manifest agreement is implied by both being checked against
-    /// the one supported version.
+    /// operation. It never *selects* semantics: the manifest's own
+    /// `format` line is the sole authority.
     UnsupportedHint(String),
+    /// §3: readers MUST fail if the hint and the manifest's `format` line
+    /// disagree.
+    HintDisagrees {
+        hint: u64,
+        manifest: u64,
+    },
+    /// §5: the version rules — what a version's recipient set and header
+    /// may hold. Unlike a declared-vs-actual mismatch this can be an
+    /// attack (a forged vault built on a broken classic key), so no repair
+    /// reads through it. The text says which rule.
+    VersionViolation(String),
+    /// The vault is (or the hint says it is) of a version whose keys this
+    /// device has no identity for.
+    NoIdentityForVersion {
+        version: u64,
+    },
     /// §3: the tree holds version 1's manifest and no version 2 one. Not
     /// an empty vault — refusing here is what stops a v2 tool from
     /// initializing a fresh vault on top of a v1 one.
@@ -143,14 +157,35 @@ impl fmt::Display for ReadError {
             ReadError::MalformedHint(got) => {
                 write!(f, "malformed sealed-format content {got:?}")
             }
-            ReadError::UnsupportedHint(v) => {
-                write!(f, "unsupported vault format '{v}' (sealed-format hint)")
-            }
+            ReadError::UnsupportedHint(v) => write!(
+                f,
+                "unsupported vault format '{v}' (sealed-format hint); this tool reads versions {}",
+                crate::format_versions_text()
+            ),
+            ReadError::HintDisagrees { hint, manifest } => write!(
+                f,
+                "the sealed-format file says version {hint} but the manifest says version {manifest}: refusing to read a vault that disagrees with itself"
+            ),
+            ReadError::VersionViolation(rule) => write!(
+                f,
+                "invalid vault: {rule}. A vault that breaks this rule may be forged with a broken classic key; \
+                 nothing was accepted. Do not repair or forget it: check the vault from another device"
+            ),
+            ReadError::NoIdentityForVersion { version } => match Kind::for_version(*version) {
+                Some(kind) => write!(
+                    f,
+                    "this vault is version {version}, {}, and this device has no identity of that kind. \
+                     Run `git-remote-sealed keygen`, then add the printed key from a device that can read the vault \
+                     (`git-remote-sealed enroll <key>`)",
+                    kind.describe()
+                ),
+                None => write!(f, "this vault is version {version}, which this tool does not read"),
+            },
             ReadError::LegacyVault => write!(
                 f,
-                "this is a version 1 sealed vault (it stores its manifest as {}); this tool implements version {}. Migrate it with a version 2 implementation first",
+                "this is a version 1 sealed vault (it stores its manifest as {}); this tool implements versions {}. Migrate it with a version 2 implementation first",
                 crate::LEGACY_MANIFEST_FILE,
-                crate::FORMAT_VERSION
+                crate::format_versions_text()
             ),
             ReadError::BundlesWithoutManifest => write!(
                 f,
@@ -226,6 +261,11 @@ pub struct Prepared {
     writer_must_be_read_only: bool,
     prev_pin: Option<pinstore::Pin>,
     next_pin: pinstore::Pin,
+    /// The identities this vault's files may be opened with: only those of
+    /// the manifest version's own type (§5). `apply` uses these, not the
+    /// caller's whole list, so a version 3 vault's bundles are never opened
+    /// with a classic identity.
+    identities: Vec<Identity>,
 }
 
 impl Prepared {
@@ -274,6 +314,11 @@ impl Prepared {
     /// (§7.4: "accepted AND applied"); a listing-only session must not.
     pub fn next_pin(&self) -> &pinstore::Pin {
         &self.next_pin
+    }
+
+    /// The identities this read may open the vault's files with (§5).
+    pub fn identities(&self) -> &[Identity] {
+        &self.identities
     }
 }
 
@@ -358,17 +403,48 @@ pub fn inspect_with(
 
     // §6.2: check `sealed-format` (§3). It is a hint — host-controlled and
     // unauthenticated — so this MAY fast-fail but never selects semantics.
-    check_hint(vault, &tree)?;
+    let hint = check_hint(vault, &tree)?;
 
-    // §6.3: decrypt and validate the manifest (§7)...
     let manifest_cipher = vault.read_blob(manifest_oid)?;
     let manifest_cipher_digest = sha256_hex(&manifest_cipher);
-    let manifest_plain = crypt::decrypt(identities, &manifest_cipher)?;
+    let manifest_stanzas = crypt::header_stanzas(&manifest_cipher);
+
+    // §5: before decrypting, the reader knows the vault only through the
+    // URL's binding. Bound to a vault pinned at version 3: the header must
+    // meet version 3's stanza rule, and only post-quantum identities are
+    // offered — a classic identity never opens this vault's files, so a
+    // vault forged with a broken classic key is not even decrypted.
+    let pinned_format = pins.bound_format(vault.url())?;
+    let offered: Vec<Identity> = match pinned_format.and_then(Kind::for_version) {
+        Some(Kind::Pq) => {
+            check_stanza_rule(3, manifest_stanzas.as_ref())?;
+            of_kind(identities, Kind::Pq)
+        }
+        _ => identities.to_vec(),
+    };
+    // §6.3: decrypt and validate the manifest (§7)...
+    let manifest_plain = crypt::decrypt(&offered, &manifest_cipher).map_err(|e| {
+        // A clearer error than age's "no matching keys" when this device
+        // has no identity of the kind the vault (by its pin, or its hint)
+        // needs. Only once decryption failed: the hint picks a message,
+        // never what is read.
+        let needed = pinned_format.unwrap_or(hint);
+        match Kind::for_version(needed) {
+            Some(kind) if !offered.iter().any(|i| i.kind() == kind) => {
+                ReadError::NoIdentityForVersion { version: needed }
+            }
+            _ => ReadError::from(e),
+        }
+    })?;
     let parsed = manifest::parse(&manifest_plain)?;
     let manifest = parsed.manifest;
-    // §3: "readers MUST fail if the two disagree" — implied here: the hint
-    // passed check_hint (== FORMAT_VERSION) and manifest::parse accepts
-    // `format 2` only, so hint == manifest format on every success path.
+    // §3: "readers MUST fail if the two disagree".
+    if hint != manifest.format {
+        return Err(ReadError::HintDisagrees {
+            hint,
+            manifest: manifest.format,
+        });
+    }
 
     // §7.4 vault identity, before anything else about the manifest: a URL
     // bound to a vault must keep serving that vault; a new URL spelling
@@ -379,11 +455,15 @@ pub fn inspect_with(
     let next_pin =
         pinstore::validate_and_advance(prev_pin.as_ref(), &manifest, &manifest_cipher_digest)?;
 
+    // §5's version rules, after the battery (a downgrade is reported as the
+    // format regression it is) and before declared vs. actual. Never read
+    // through, not even by a repair: a violation can be a forgery.
+    check_version_rules(&manifest, manifest_stanzas.as_ref())?;
+
     // §5 declared vs. actual, AFTER the §7.4 battery: a rolled-back or
     // substituted generation that also happens to mismatch is reported as
     // the attack §7.4 names, not as the writer bug this check names (its
     // error says "not an attack", and would be wrong there).
-    let manifest_stanzas = crypt::header_stanzas(&manifest_cipher);
     let recipient_mismatch = match check_declared_recipients(&manifest, manifest_stanzas.as_ref()) {
         Ok(()) => None,
         Err(mismatch) if repair => Some(mismatch),
@@ -394,6 +474,11 @@ pub fn inspect_with(
     // file set exactly.
     manifest.check_tree_files(tree.files.keys().map(String::as_str))?;
 
+    // §5: a version's files are opened with that version's keys only.
+    let identities = match Kind::for_version(manifest.format) {
+        Some(Kind::Pq) => of_kind(&offered, Kind::Pq),
+        _ => offered,
+    };
     Ok(Inspection::Vault(Box::new(Prepared {
         tree,
         manifest,
@@ -403,6 +488,7 @@ pub fn inspect_with(
         writer_must_be_read_only: parsed.writer_must_be_read_only,
         prev_pin,
         next_pin,
+        identities,
     })))
 }
 
@@ -410,12 +496,8 @@ pub fn inspect_with(
 /// repository at `dest_git_dir` (objects only — never refs, §6.5), verify
 /// every manifest sha exists (re-applying per §6.5 if not), then persist
 /// the advanced pin.
-pub fn apply(
-    vault: &VaultRepo,
-    dest_git_dir: &Path,
-    identities: &[Identity],
-    prepared: &Prepared,
-) -> Result<(), ReadError> {
+pub fn apply(vault: &VaultRepo, dest_git_dir: &Path, prepared: &Prepared) -> Result<(), ReadError> {
+    let identities = prepared.identities();
     let m = &prepared.manifest;
     let tree = &prepared.tree;
 
@@ -498,7 +580,7 @@ pub fn fetch_and_report(
 ) -> Result<ReadOutcome, ReadError> {
     let inspection = inspect(vault, identities)?;
     if let Inspection::Vault(prepared) = &inspection {
-        apply(vault, dest_git_dir, identities, prepared)?;
+        apply(vault, dest_git_dir, prepared)?;
     }
     Ok(inspection.outcome())
 }
@@ -541,9 +623,94 @@ pub fn check_declared_recipients(
     Ok(())
 }
 
+fn of_kind(identities: &[Identity], kind: Kind) -> Vec<Identity> {
+    identities
+        .iter()
+        .filter(|i| i.kind() == kind)
+        .cloned()
+        .collect()
+}
+
+/// §5, "The version says what kind of set it is": a manifest's version and
+/// its recipient types go together.
+/// - Version 2: no `recipient` line of a listed type valid only for a later
+///   version. Unlisted types stay as before.
+/// - Version 3: at least one `recipient` line, every one of a type valid
+///   for version 3, and every non-grease stanza of the ciphertext's header
+///   of such a type. An unknown stanza tag, or a header whose stanzas
+///   cannot be read, fails: this rule fails closed.
+pub fn check_version_rules(m: &Manifest, stanzas: Option<&HeaderStanzas>) -> Result<(), ReadError> {
+    use std::str::FromStr;
+    let violation = |rule: String| Err(ReadError::VersionViolation(rule));
+    match Kind::for_version(m.format) {
+        Some(Kind::X25519) => {
+            for r in &m.recipients {
+                if let Ok(rcpt) = Recipient::from_str(r) {
+                    if rcpt.kind().version() != m.format {
+                        return violation(format!(
+                            "a version {} manifest declares a {} recipient ({}), which needs version {}",
+                            m.format,
+                            rcpt.kind().describe(),
+                            rcpt.fingerprint(),
+                            rcpt.kind().version()
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(Kind::Pq) => {
+            if m.is_pre_recipient() {
+                return violation("a version 3 manifest declares no recipient".to_owned());
+            }
+            for r in &m.recipients {
+                match Recipient::from_str(r) {
+                    Ok(rcpt) if rcpt.kind() == Kind::Pq => {}
+                    Ok(rcpt) => {
+                        return violation(format!(
+                            "a version 3 manifest declares a {} recipient ({})",
+                            rcpt.kind().describe(),
+                            rcpt.fingerprint()
+                        ))
+                    }
+                    Err(_) => {
+                        return violation(format!(
+                            "a version 3 manifest declares a recipient of a type this tool does not know ({})",
+                            crate::keys::fingerprint(r)
+                        ))
+                    }
+                }
+            }
+            check_stanza_rule(3, stanzas)
+        }
+        None => violation(format!("version {} has no recipient types", m.format)),
+    }
+}
+
+/// §5: every non-grease stanza of a version 3 header carries a version 3
+/// type's tag. `None` (an unreadable header) fails too.
+fn check_stanza_rule(version: u64, stanzas: Option<&HeaderStanzas>) -> Result<(), ReadError> {
+    let Some(stanzas) = stanzas else {
+        return Err(ReadError::VersionViolation(format!(
+            "the manifest's age header cannot be read, so it cannot be shown to meet version {version}'s rule"
+        )));
+    };
+    let wrong = stanzas
+        .by_type
+        .keys()
+        .any(|tag| Kind::of_tag(tag).is_none_or(|k| k.version() != version));
+    if !wrong && stanzas.total() > 0 {
+        return Ok(());
+    }
+    Err(ReadError::VersionViolation(format!(
+        "the manifest is encrypted to {stanzas}, but a version {version} vault is encrypted to {} keys only",
+        Kind::for_version(version).map_or("listed", |k| k.describe())
+    )))
+}
+
 /// §6.2/§3: `sealed-format` must exist, spell a canonical ASCII decimal
-/// version plus a single LF, and be a version we support.
-fn check_hint(vault: &VaultRepo, tree: &VaultTree) -> Result<(), ReadError> {
+/// version plus a single LF, and be a version we support. Returns it.
+fn check_hint(vault: &VaultRepo, tree: &VaultTree) -> Result<u64, ReadError> {
     let oid = tree
         .files
         .get(crate::FORMAT_HINT_FILE)
@@ -551,10 +718,11 @@ fn check_hint(vault: &VaultRepo, tree: &VaultTree) -> Result<(), ReadError> {
     let bytes = vault.read_blob(oid)?;
     let version = parse_hint(&bytes)
         .ok_or_else(|| ReadError::MalformedHint(String::from_utf8_lossy(&bytes).into_owned()))?;
-    if version != FORMAT_VERSION.to_string() {
-        return Err(ReadError::UnsupportedHint(version));
-    }
-    Ok(())
+    FORMAT_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| v.to_string() == version)
+        .ok_or(ReadError::UnsupportedHint(version))
 }
 
 fn parse_hint(bytes: &[u8]) -> Option<String> {
@@ -679,6 +847,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn version_rules_tie_the_version_to_the_key_types() {
+        // §5, "The version says what kind of set it is".
+        use crate::keys::Identity;
+        let classic = Identity::generate_x25519().to_public();
+        let pq: Vec<_> = (0..2)
+            .map(|_| Identity::generate_pq().to_public())
+            .collect();
+        let manifest = |format: u64, lines: &[String]| {
+            let mut text = format!(
+                "format {format}\nobjectformat sha1\nvault {}\ncounter 1\nseqfloor 1\n",
+                "ab".repeat(16)
+            );
+            for l in lines {
+                text.push_str(&format!("recipient {l}\n"));
+            }
+            manifest::parse(text.as_bytes()).expect("parses").manifest
+        };
+        let header = |rcpts: &[Recipient]| {
+            crypt::header_stanzas(&crypt::encrypt(rcpts, b"m").expect("encrypt"))
+        };
+        let pq_lines: Vec<String> = pq.iter().map(ToString::to_string).collect();
+        let pq_header = header(&pq);
+        let classic_header = header(std::slice::from_ref(&classic));
+        let rule = |m: &Manifest, h: Option<&HeaderStanzas>| match check_version_rules(m, h) {
+            Ok(()) => Ok(()),
+            Err(ReadError::VersionViolation(r)) => Err(r),
+            Err(e) => panic!("{e}"),
+        };
+
+        // Version 2: classic lines, a plugin line, or none at all (pre-recipient).
+        let v2 = manifest(2, &[classic.to_string(), "age1yubikey1qwerty".to_owned()]);
+        assert_eq!(rule(&v2, classic_header.as_ref()), Ok(()));
+        assert_eq!(rule(&manifest(2, &[]), classic_header.as_ref()), Ok(()));
+        // ...but never a post-quantum line.
+        let e = rule(&manifest(2, &pq_lines), pq_header.as_ref()).expect_err("pq in v2");
+        assert!(e.contains("needs version 3"), "{e}");
+
+        // Version 3: post-quantum lines and post-quantum stanzas only.
+        let v3 = manifest(3, &pq_lines);
+        assert_eq!(rule(&v3, pq_header.as_ref()), Ok(()));
+        assert!(
+            rule(&manifest(3, &[]), pq_header.as_ref()).is_err(),
+            "pre-recipient"
+        );
+        let mixed = [pq_lines.clone(), vec![classic.to_string()]].concat();
+        assert!(
+            rule(&manifest(3, &mixed), pq_header.as_ref()).is_err(),
+            "a classic line"
+        );
+        let plugin = [pq_lines.clone(), vec!["age1yubikey1qwerty".to_owned()]].concat();
+        assert!(
+            rule(&manifest(3, &plugin), pq_header.as_ref()).is_err(),
+            "an unknown line"
+        );
+        // The stanza rule: the forgery that declares post-quantum lines over
+        // a classic stanza is what this exists to stop (note 5d).
+        let e = rule(&v3, classic_header.as_ref()).expect_err("classic stanza");
+        assert!(e.contains("1 X25519 key(s)"), "{e}");
+        assert!(rule(&v3, None).is_err(), "unreadable header fails closed");
+        let mut unknown = pq_header.clone().expect("header");
+        unknown.by_type.insert("piv-p256".to_owned(), 1);
+        assert!(
+            rule(&v3, Some(&unknown)).is_err(),
+            "an unknown tag fails closed"
+        );
+        assert!(
+            rule(&v3, Some(&HeaderStanzas::default())).is_err(),
+            "no stanza at all"
+        );
+    }
+
+    #[test]
     fn declared_vs_actual_compares_stanzas_by_type() {
         // §5: fewer stanzas than lines, or more, is INVALID — and so is a
         // stanza of a type no line declares; a pre-recipient manifest and a
@@ -716,9 +956,9 @@ mod tests {
         assert_eq!((extra.declared, extra.stanzas.total()), (2, 3));
         assert_eq!(extra.consequence(), "an undeclared key can read it");
         assert!(
-            extra.to_string().contains(
-                "encrypted to 2 X25519 key(s) and 1 other recipient stanza(s) (piv-p256)"
-            ),
+            extra
+                .to_string()
+                .contains("encrypted to 2 X25519 key(s) and 1 piv-p256 stanza(s)"),
             "{extra}"
         );
         // One X25519 stanza plus a plugin stanza: same total, wrong types.

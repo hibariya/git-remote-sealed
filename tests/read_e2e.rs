@@ -400,21 +400,25 @@ fn new_incremental_restores_pruned_cached_prerequisites() {
 fn hint_version_mismatch_is_refused() {
     // §3: a host-controlled `sealed-format` that disagrees fast-fails; it
     // never selects semantics (the manifest is still a valid v2 one).
-    let fx = fixture("hint", ObjectFormat::Sha1, None, false);
-    let mut files = fx.with_manifest(&fx.gen1, &fx.manifest_gen1());
-    for (name, bytes) in files.iter_mut() {
-        if name == "sealed-format" {
-            *bytes = b"3\n".to_vec();
+    // A supported version that is not the manifest's fails once the
+    // manifest says otherwise ("readers MUST fail if the two disagree").
+    for (hint, expected) in [
+        ("4", "unsupported vault format '4'"),
+        ("3", "says version 3 but the manifest says version 2"),
+    ] {
+        let fx = fixture(&format!("hint{hint}"), ObjectFormat::Sha1, None, false);
+        let mut files = fx.with_manifest(&fx.gen1, &fx.manifest_gen1());
+        for (name, bytes) in files.iter_mut() {
+            if name == "sealed-format" {
+                *bytes = format!("{hint}\n").into_bytes();
+            }
         }
+        fx.remote.commit(&files, "main");
+        let (_, out) = fx.clone_to("clone", &[]);
+        assert!(!out.status.success());
+        let err = stderr_of(&out);
+        assert!(err.contains(expected), "hint {hint}: stderr: {err}");
     }
-    fx.remote.commit(&files, "main");
-    let (_, out) = fx.clone_to("clone", &[]);
-    assert!(!out.status.success());
-    let err = stderr_of(&out);
-    assert!(
-        err.contains("unsupported vault format '3'"),
-        "stderr: {err}"
-    );
 }
 
 #[test]

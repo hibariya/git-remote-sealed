@@ -1,6 +1,5 @@
 //! Encryption glue: §5 — every encrypted file is a binary age v1 file,
-//! encrypted to the vault's recipient set. X25519 recipients are the
-//! baseline; this skeleton implements only those.
+//! encrypted to the vault's recipient set, of one listed type (`keys`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -68,8 +67,7 @@ pub fn encrypt_stream<R: Read, W: Write>(
     Ok((n, output))
 }
 
-/// The stanza tag of an X25519 recipient (`-> X25519 ...`).
-pub const X25519_TAG: &str = "X25519";
+pub use crate::keys::{PQ_TAG, X25519_TAG};
 
 /// What an age header's recipient stanzas say about who can open the
 /// file: one count per stanza type (the tag after `-> `), grease excluded
@@ -77,8 +75,8 @@ pub const X25519_TAG: &str = "X25519";
 /// what lets a recipient find its own stanza), so this needs no identity.
 ///
 /// Counting by type rather than "X25519 vs. the rest" is what lets the §5
-/// check reject a stanza of a type nobody declared, and what a future
-/// recipient type (post-quantum) plugs into: one more recognized tag.
+/// check reject a stanza of a type nobody declared, and what the version
+/// rules read: a version 3 header has `mlkem768x25519` stanzas only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderStanzas {
     /// tag -> number of stanzas with that tag.
@@ -108,26 +106,24 @@ impl HeaderStanzas {
     }
 }
 
-/// "2 X25519 key(s)", or with the other types spelled out: "2 X25519
-/// key(s) and 1 other recipient stanza(s) (scrypt)".
+/// One "N <type> key(s)" per stanza type, listed types by name ("2
+/// X25519 key(s)", "3 post-quantum key(s)"), others by tag ("1 scrypt
+/// stanza(s)"); "no recipient stanza" when there is none.
 impl fmt::Display for HeaderStanzas {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} X25519 key(s)", self.x25519())?;
-        let others: Vec<&str> = self
-            .by_type
-            .keys()
-            .map(String::as_str)
-            .filter(|t| *t != X25519_TAG)
-            .collect();
-        if !others.is_empty() {
-            write!(
-                f,
-                " and {} other recipient stanza(s) ({})",
-                self.other(),
-                others.join(", ")
-            )?;
+        if self.by_type.is_empty() {
+            return write!(f, "no recipient stanza");
         }
-        Ok(())
+        let parts: Vec<String> = self
+            .by_type
+            .iter()
+            .map(|(tag, n)| match crate::keys::Kind::of_tag(tag) {
+                Some(crate::keys::Kind::X25519) => format!("{n} X25519 key(s)"),
+                Some(crate::keys::Kind::Pq) => format!("{n} post-quantum key(s)"),
+                None => format!("{n} {tag} stanza(s)"),
+            })
+            .collect();
+        write!(f, "{}", parts.join(" and "))
     }
 }
 
@@ -136,10 +132,9 @@ impl fmt::Display for HeaderStanzas {
 /// tell apart (a plugin recipient): its stanzas are not comparable.
 pub fn recipient_tag(recipient: &str) -> Option<&'static str> {
     use std::str::FromStr;
-    if Recipient::from_str(recipient).is_ok() {
-        return Some(X25519_TAG);
-    }
-    None
+    Recipient::from_str(recipient)
+        .ok()
+        .map(|r| r.kind().stanza_tag())
 }
 
 /// §5: the stanzas a set of `recipient` lines calls for, by type — or
@@ -245,6 +240,7 @@ mod tests {
         let h = header_stanzas(greased).expect("readable header");
         assert_eq!((h.x25519(), h.other(), h.total()), (1, 0, 1));
         assert_eq!(h.to_string(), "1 X25519 key(s)");
+        assert_eq!(HeaderStanzas::default().to_string(), "no recipient stanza");
         // A non-X25519 recipient (passphrase, plugin) is counted under its
         // own tag: the §5 check compares by type.
         let mixed: &[u8] = b"age-encryption.org/v1\n-> X25519 aaaa\nbbbb\n-> scrypt cccc 18\ndddd\n-> piv-p256 eeee\nffff\n--- mac\n";
@@ -254,7 +250,7 @@ mod tests {
         assert_eq!(h.by_type["piv-p256"], 1);
         assert_eq!(
             h.to_string(),
-            "1 X25519 key(s) and 2 other recipient stanza(s) (piv-p256, scrypt)"
+            "1 X25519 key(s) and 1 piv-p256 stanza(s) and 1 scrypt stanza(s)"
         );
         assert_eq!(
             header_stanzas(b"age-encryption.org/v1\n-> X25519 a\n"),
@@ -275,6 +271,8 @@ mod tests {
         );
         assert_eq!(recipient_tag(&a), Some(X25519_TAG));
         assert_eq!(recipient_tag("age1yubikey1qwerty"), None);
+        let pq = Identity::generate_pq().to_public().to_string();
+        assert_eq!(recipient_tag(&pq), Some(PQ_TAG));
         assert_eq!(
             declared_stanzas([&a, &"age1yubikey1qwerty".to_owned()]),
             None
@@ -333,5 +331,37 @@ mod tests {
         let last = ciphertext.len() - 1;
         ciphertext[last] ^= 0x01;
         assert!(decrypt(&[id], &ciphertext).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use super::*;
+
+    #[test]
+    fn post_quantum_headers_carry_only_their_own_tag_besides_grease() {
+        // Version 3's stanza rule fails closed on any tag it does not know
+        // (§5), so a stanza age adds at random would make reads fail at
+        // random. age 0.13 adds one grease stanza to every header; the
+        // count skips it. Many encryptions, to meet the random tags.
+        let ids: Vec<Identity> = (0..2).map(|_| Identity::generate_pq()).collect();
+        let rcpts: Vec<Recipient> = ids.iter().map(Identity::to_public).collect();
+        for _ in 0..300 {
+            let ct = encrypt(&rcpts, b"m").expect("encrypt");
+            let h = header_stanzas(&ct).expect("readable header");
+            assert_eq!(
+                h.by_type,
+                [(PQ_TAG.to_owned(), 2)].into_iter().collect(),
+                "{h}"
+            );
+        }
+        let pt = decrypt(&ids[1..], &encrypt(&rcpts, b"m").expect("encrypt")).expect("decrypt");
+        assert_eq!(pt, b"m");
+        assert_eq!(
+            header_stanzas(&encrypt(&rcpts, b"m").expect("encrypt"))
+                .expect("header")
+                .to_string(),
+            "2 post-quantum key(s)"
+        );
     }
 }

@@ -45,9 +45,9 @@ use crate::manifest::{BundleRecord, Manifest, ManifestError, ObjectFormat, MAX_C
 use crate::names::{self, BundleName, NameClass, NameError, MAX_SEQ};
 use crate::pinstore::{self, PinError, WritePins};
 use crate::reader::{self, Inspection, Prepared, ReadError};
+use crate::sha256_hex;
 use crate::srcrepo;
 use crate::vaultrepo::{self, GitError, PushOutcome, TreeEntry, VaultRepo};
-use crate::{sha256_hex, FORMAT_VERSION};
 
 /// §8.5 says retry; nothing bounds it, so this does (documented choice).
 pub const MAX_ATTEMPTS: usize = 5;
@@ -738,7 +738,7 @@ impl Ctx<'_> {
                 &scratch,
             )?;
             let manifest = Manifest {
-                format: FORMAT_VERSION,
+                format: crate::keys::Kind::X25519.version(),
                 object_format: of,
                 vault_id: fresh_vault_id(),
                 counter: 1,
@@ -901,7 +901,8 @@ impl Ctx<'_> {
             _ => pick_head(srcrepo::head_symref(self.source)?.as_deref(), &refs),
         };
         let mut manifest = Manifest {
-            format: FORMAT_VERSION,
+            // §5: a push keeps the vault's version.
+            format: m.format,
             object_format: m.object_format,
             vault_id: m.vault_id.clone(),
             counter,
@@ -1165,7 +1166,8 @@ pub(crate) fn build_commit(
     let manifest_digest = sha256_hex(&cipher);
 
     let mut entries = preserved.to_vec();
-    let hint = format!("{FORMAT_VERSION}\n");
+    // §3: the hint spells the manifest's own version.
+    let hint = format!("{}\n", manifest.format);
     entries.push(TreeEntry::blob(
         crate::FORMAT_HINT_FILE,
         &vault.write_blob(hint.as_bytes())?,

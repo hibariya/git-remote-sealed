@@ -678,6 +678,16 @@ impl PinStore {
         self.load_vault(vault_id)
     }
 
+    /// §5: the version the vault bound to `url` is pinned at — what a reader
+    /// knows before decrypting anything. `None` when the URL is not bound
+    /// yet (a new spelling, first contact) or its vault has no pin.
+    pub fn bound_format(&self, url: &str) -> Result<Option<u64>, PinError> {
+        match self.association(url)? {
+            Some(vault_id) => Ok(self.load_vault(&vault_id)?.map(|p| p.format)),
+            None => Ok(None),
+        }
+    }
+
     /// The pin a URL is bound to, read straight from the files (no lock, no
     /// migration): what `info` shows. Falls back to the 0.1.0 per-URL pin
     /// so an upgraded repository shows its memory before its first
