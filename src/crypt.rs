@@ -88,18 +88,6 @@ impl HeaderStanzas {
         *self.by_type.entry(tag.to_owned()).or_insert(0) += 1;
     }
 
-    /// `-> X25519 ...` stanzas: one per X25519 recipient the file was
-    /// encrypted to.
-    pub fn x25519(&self) -> usize {
-        self.by_type.get(X25519_TAG).copied().unwrap_or(0)
-    }
-
-    /// Stanzas of any other type — a passphrase (`scrypt`) or a plugin
-    /// recipient.
-    pub fn other(&self) -> usize {
-        self.total() - self.x25519()
-    }
-
     /// Every recipient stanza, whatever its type.
     pub fn total(&self) -> usize {
         self.by_type.values().sum()
@@ -189,9 +177,10 @@ pub fn header_stanzas(ciphertext: &[u8]) -> Option<HeaderStanzas> {
     None // no MAC line: truncated header, not something to reason about
 }
 
-/// The X25519 stanza count alone (`header_stanzas`).
+/// Every recipient stanza of an age file's header, whatever its type
+/// (`header_stanzas`): how many keys it is encrypted to.
 pub fn recipient_count(ciphertext: &[u8]) -> Option<usize> {
-    header_stanzas(ciphertext).map(|h| h.x25519())
+    header_stanzas(ciphertext).map(|h| h.total())
 }
 
 /// Decrypt with any of the given identities.
@@ -238,14 +227,14 @@ mod tests {
         let greased: &[u8] = b"age-encryption.org/v1\n-> X25519 aaaa\nbbbb\n-> <+=V!r-grease *pYpm6zm pr\n\n--- mac\n";
         assert_eq!(recipient_count(greased), Some(1));
         let h = header_stanzas(greased).expect("readable header");
-        assert_eq!((h.x25519(), h.other(), h.total()), (1, 0, 1));
+        assert_eq!(h.total(), 1);
         assert_eq!(h.to_string(), "1 X25519 key(s)");
         assert_eq!(HeaderStanzas::default().to_string(), "no recipient stanza");
         // A non-X25519 recipient (passphrase, plugin) is counted under its
         // own tag: the §5 check compares by type.
         let mixed: &[u8] = b"age-encryption.org/v1\n-> X25519 aaaa\nbbbb\n-> scrypt cccc 18\ndddd\n-> piv-p256 eeee\nffff\n--- mac\n";
         let h = header_stanzas(mixed).expect("readable header");
-        assert_eq!((h.x25519(), h.other(), h.total()), (1, 2, 3));
+        assert_eq!((h.by_type[X25519_TAG], h.total()), (1, 3));
         assert_eq!(h.by_type["scrypt"], 1);
         assert_eq!(h.by_type["piv-p256"], 1);
         assert_eq!(

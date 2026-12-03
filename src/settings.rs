@@ -9,14 +9,11 @@
 //!   `git config sealed.identity`;
 //! - chunk threshold: `git config sealed.chunk-mb`, default 4 (§4.2's
 //!   SHOULD for JGit-on-Android recipients; with unbounded chunk counts
-//!   small chunks cost nothing, so the safe value is the default);
-//! - the LEGACY recipient list: every value of `git config --get-all
-//!   sealed.recipients`, each split on whitespace, each an `age1…` X25519
-//!   recipient. Before 0.3.0 this was the per-device half of the recipient
-//!   set. It is read in exactly two places now: `upgrade` (§9.2) records
-//!   it, and writes to a current vault check it against the manifest — a
-//!   key it names that the vault does not have is refused, never silently
-//!   ignored (`writer::writable_set`).
+//!   small chunks cost nothing, so the safe value is the default).
+//!
+//! `sealed.recipients` and `sealed.allow-recipient-shrink` (0.1.x/0.2.x)
+//! are not read any more (the drop-upgrade ADR); a value left behind earns
+//! a one-line note.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -42,11 +39,6 @@ pub enum SettingsError {
         path: String,
         detail: String,
     },
-    /// `sealed.recipients` holds a token that is not an age X25519 recipient.
-    BadRecipient {
-        token: String,
-        detail: String,
-    },
     /// `sealed.chunk-mb` is not a positive integer.
     BadChunkMb(String),
     Git(GitError),
@@ -66,10 +58,6 @@ impl fmt::Display for SettingsError {
             SettingsError::BadIdentityFile { path, detail } => {
                 write!(f, "identity file {path}: {detail}")
             }
-            SettingsError::BadRecipient { token, detail } => write!(
-                f,
-                "sealed.recipients entry {token:?} is not an age recipient: {detail}"
-            ),
             SettingsError::BadChunkMb(v) => write!(
                 f,
                 "sealed.chunk-mb must be a positive integer (MiB), got {v:?}"
@@ -92,9 +80,6 @@ pub struct Settings {
     pub git_dir: PathBuf,
     pub identity_path: PathBuf,
     pub identities: Vec<Identity>,
-    /// The legacy `sealed.recipients` list, validated, in config order
-    /// (see the module comment for its two remaining uses).
-    pub legacy_recipients: Vec<Recipient>,
     /// Writer-local chunk threshold in bytes (§4.2).
     pub chunk_bytes: u64,
 }
@@ -121,26 +106,14 @@ impl Settings {
                 detail,
             })?;
 
-        let mut legacy_recipients = Vec::new();
-        for value in srcrepo::config_get_all(&git_dir, "sealed.recipients")? {
-            for token in value.split_whitespace() {
-                let r =
-                    Recipient::from_str(token).map_err(|detail| SettingsError::BadRecipient {
-                        token: token.to_owned(),
-                        detail: detail.to_string(),
-                    })?;
-                legacy_recipients.push(r);
+        // The drop-upgrade ADR: these fed `upgrade`, which is gone. A value
+        // left behind would otherwise be ignored without a word.
+        for key in ["sealed.recipients", "sealed.allow-recipient-shrink"] {
+            if srcrepo::config_get(&git_dir, key)?.is_some() {
+                eprintln!(
+                    "git-remote-sealed: note: {key} is ignored (the vault's manifest records its keys); remove it: git config --show-origin --get-all {key}"
+                );
             }
-        }
-
-        // 0.2.x's opt-in for writing with fewer recipients than the vault
-        // has. `revoke` replaced it (0.3.0); a value left behind would
-        // otherwise be ignored without a word, and its owner is exactly
-        // the user the upgrade's count check is about to confuse.
-        if srcrepo::config_get(&git_dir, "sealed.allow-recipient-shrink")?.is_some() {
-            eprintln!(
-                "git-remote-sealed: warning: sealed.allow-recipient-shrink has no effect since 0.3.0 (`git-remote-sealed revoke <age1...>` removes a key; `upgrade --yes` records a smaller set); remove it from config: git config --show-origin --get-all sealed.allow-recipient-shrink"
-            );
         }
 
         let chunk_mb = match srcrepo::config_get(&git_dir, "sealed.chunk-mb")? {
@@ -157,7 +130,6 @@ impl Settings {
             git_dir,
             identity_path,
             identities,
-            legacy_recipients,
             chunk_bytes: chunk_mb.saturating_mul(1024 * 1024),
         })
     }
@@ -168,11 +140,10 @@ impl Settings {
     }
 
     /// The writer's configuration: this device's own recipients (what a
-    /// vault-initializing write declares, §8) and the legacy list.
+    /// vault-initializing write declares, §8).
     pub fn writer_config(&self) -> WriterConfig {
         WriterConfig {
             own_recipients: self.own_recipients(),
-            legacy_recipients: self.legacy_recipients.clone(),
             chunk_bytes: self.chunk_bytes,
         }
     }
@@ -212,7 +183,8 @@ fn identity_path(git_dir: &Path) -> Result<PathBuf, SettingsError> {
 }
 
 /// Parse an age identity file: `#` comment lines and blank lines are
-/// ignored; every remaining line must be an age X25519 secret key.
+/// ignored; every remaining line must be an age secret key of a listed
+/// type (X25519 or post-quantum).
 pub fn parse_identity_file(text: &str) -> Result<Vec<Identity>, String> {
     let mut identities = Vec::new();
     for line in text.lines() {
@@ -262,27 +234,21 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_set_is_own_plus_legacy_deduplicated() {
-        // §9.2: the set an upgrade records is own identities' recipients
-        // plus the legacy list, each key once.
-        let own = Identity::generate_x25519();
-        let other = Identity::generate_x25519();
-        let settings = Settings {
-            git_dir: PathBuf::from("/nonexistent"),
-            identity_path: PathBuf::from("/nonexistent/key.txt"),
-            identities: vec![own.clone()],
-            legacy_recipients: vec![other.to_public(), own.to_public(), other.to_public()],
-            chunk_bytes: 1,
-        };
-        let set: Vec<String> = settings
-            .writer_config()
-            .upgrade_set()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+    fn identity_file_holds_both_kinds() {
+        // The migration keeps a classic and a post-quantum key side by side.
+        let classic = Identity::generate_x25519();
+        let pq = Identity::generate_pq();
+        use age::secrecy::ExposeSecret;
+        let text = format!(
+            "{}\n# post-quantum\n{}\n",
+            classic.to_secret_string().expose_secret(),
+            pq.to_secret_string().expose_secret()
+        );
+        let parsed = parse_identity_file(&text).expect("parses");
+        let kinds: Vec<_> = parsed.iter().map(Identity::kind).collect();
         assert_eq!(
-            set,
-            vec![own.to_public().to_string(), other.to_public().to_string()]
+            kinds,
+            vec![crate::keys::Kind::X25519, crate::keys::Kind::Pq]
         );
     }
 }

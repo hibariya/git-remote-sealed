@@ -36,7 +36,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use crate::keys::{Identity, Recipient};
+use crate::keys::{Identity, Kind, Recipient};
 use age::secrecy::ExposeSecret;
 
 use crate::bundling::{self, BundleError, BundleSpec, Stored};
@@ -79,46 +79,40 @@ pub enum WriteError {
     /// §7.3: the manifest contained a line type this implementation does not
     /// know; writing would silently delete it.
     ReadOnlyVault,
-    /// §5/§8: the manifest declares no recipient set; the only write allowed
-    /// against it is the upgrade of §9.2. Carries what that upgrade would
-    /// record from this device, so the user can judge it before running it.
+    /// §5/§8: the manifest declares no recipient set; the only write this
+    /// implementation offers against it is the set replacement of §9.3
+    /// (`rekey`). Carries what the ciphertext says, so the user can judge
+    /// how many keys to name.
     PreRecipientVault {
-        would_record: Vec<String>,
         stanzas: Option<HeaderStanzas>,
     },
-    /// The legacy `sealed.recipients` names a key the generation being
-    /// written will not have. Ignoring it would silently drop a recipient
-    /// the user meant to have; obeying it is not this version's job (§9.1).
-    /// `new_vault`: the write initializes a vault, whose set is this
-    /// device's own keys — the fix is to remove the entry, push, then
-    /// `enroll` the key, not to enroll it first (there is no vault yet).
-    StaleRecipientConfig {
-        key: String,
-        new_vault: bool,
-    },
     /// The manifest declares a recipient this implementation cannot
-    /// encrypt to (§5: X25519 is the baseline; other types are optional).
+    /// encrypt to (§5: the listed types; plugins are optional). Shown by
+    /// fingerprint.
     UnsupportedRecipient(String),
+    /// §5/§9.1: `enroll` keeps the version, so the key must be of the
+    /// vault's type; a vault changes type only through `rekey` (§9.3).
+    WrongKindForVault {
+        fingerprint: String,
+        key: Kind,
+        vault_version: u64,
+    },
+    /// §9.3: one set holds one type (§5: no mixing).
+    MixedKinds,
+    /// §9.3: a replacement never moves to a lower version.
+    LowerVersion {
+        from: u64,
+        to: u64,
+    },
+    /// The rekey ADR: the writer's own key of the new type is always in
+    /// the new set, and `rekey` never makes one.
+    NoOwnKeyOfKind(Kind),
     /// §8/§9.1: the recipient set of a written generation must be non-empty.
     EmptyRecipientSet,
     /// §9.1: removing this device's own recipient needs explicit
     /// confirmation — the device loses read access to the result.
     RevokeOwnKeyNeedsYes {
         key: String,
-    },
-    /// §9.2: the set this device would record is not the size of the
-    /// manifest ciphertext's X25519 recipient set. A larger set is the
-    /// stale-configuration case, refused outright; a smaller one is
-    /// refused until confirmed (`--yes`: a lost device).
-    UpgradeCountMismatch {
-        would_record: Vec<String>,
-        stanzas: usize,
-    },
-    /// §9.2: the manifest ciphertext has non-X25519 stanzas, so the set
-    /// size cannot be checked; the user must confirm the set explicitly.
-    UpgradeCountUnknown {
-        would_record: Vec<String>,
-        stanzas: HeaderStanzas,
     },
     /// §8 preamble.
     ShallowRepository,
@@ -180,46 +174,47 @@ impl fmt::Display for WriteError {
                 f,
                 "the vault manifest has lines this version does not understand; refusing to write (read-only) — update git-remote-sealed"
             ),
-            WriteError::PreRecipientVault {
-                would_record,
-                stanzas,
-            } => {
+            WriteError::PreRecipientVault { stanzas } => {
                 let ciphertext = match stanzas {
                     Some(h) => h.to_string(),
                     None => "an unknown number of keys".to_owned(),
                 };
                 write!(
                     f,
-                    "this vault was written before recipients were recorded in the manifest, so no write (a push, enroll, revoke or compact) can know whom to encrypt to; \
-                     the only write it accepts is `git-remote-sealed upgrade`, once.\n\
-                     Run it here. It would record {} recipient(s):\n{}\n\
-                     (this device's identity plus `sealed.recipients`); the manifest ciphertext is encrypted to {ciphertext}, and the two counts must agree",
-                    would_record.len(),
-                    bullet_list(would_record)
+                    "this vault was written before recipients were recorded in the manifest, so no write (a push, enroll, revoke or compact) can know whom to encrypt to. \
+                     Record them with `git-remote-sealed rekey <key-or-file>...`, naming every key the vault should have (this device's is added for you); \
+                     run it without --yes first to see the plan. The manifest ciphertext is encrypted to {ciphertext}"
                 )
             }
-            WriteError::StaleRecipientConfig {
+            WriteError::UnsupportedRecipient(fp) => write!(
+                f,
+                "the vault's recipient set includes a key ({fp}) of a type this implementation cannot encrypt to (it knows X25519 and post-quantum keys)"
+            ),
+            WriteError::WrongKindForVault {
+                fingerprint,
                 key,
-                new_vault: true,
+                vault_version,
             } => write!(
                 f,
-                "`sealed.recipients` names {key}, but a new vault is encrypted to this device's own key only. \
-                 sealed.recipients is ignored since 0.3.0 — the vault's manifest declares the set — so this would silently drop that key. \
-                 Remove it from config (`git config --show-origin --get-all sealed.recipients`; a global entry can be moved into the repositories of the vaults that use it), \
-                 push, then run `git-remote-sealed enroll {key}` to add it"
+                "{fingerprint} is a {} key, but this vault is version {vault_version}, {}: age does not mix the two in one vault. \
+                 To move the vault to another kind of key, replace the whole list with `git-remote-sealed rekey`",
+                key.describe(),
+                Kind::for_version(*vault_version).map_or("unknown", |k| k.describe())
             ),
-            WriteError::StaleRecipientConfig {
-                key,
-                new_vault: false,
-            } => write!(
+            WriteError::MixedKinds => write!(
                 f,
-                "`sealed.recipients` names {key}, which is not a recipient of this vault. \
-                 sealed.recipients is ignored since 0.3.0 — the vault's manifest declares the set — so this would silently drop that key: \
-                 run `git-remote-sealed enroll {key}` to add it, or remove it from config (`git config --show-origin --get-all sealed.recipients`)"
+                "the keys given are of more than one kind (classic and post-quantum); one vault holds one kind"
             ),
-            WriteError::UnsupportedRecipient(r) => write!(
+            WriteError::LowerVersion { from, to } => write!(
                 f,
-                "the vault's recipient set includes {r}, which is not an X25519 recipient; this implementation cannot encrypt to it"
+                "this vault is version {from}; these keys would make it version {to}, and a vault never goes back to a lower version \
+                 (readers refuse it as a downgrade). To go back, push to a new vault"
+            ),
+            WriteError::NoOwnKeyOfKind(kind) => write!(
+                f,
+                "this device has no {} identity, and the new key list must include it (or this device could not read the result). \
+                 Run `git-remote-sealed keygen` first",
+                kind.describe()
             ),
             WriteError::EmptyRecipientSet => write!(
                 f,
@@ -229,37 +224,6 @@ impl fmt::Display for WriteError {
                 f,
                 "{key} is this device's own recipient: revoking it means this device can no longer read the vault it just wrote. \
                  To proceed: git-remote-sealed revoke --yes {key}"
-            ),
-            WriteError::UpgradeCountMismatch {
-                would_record,
-                stanzas,
-            } => {
-                let configured = would_record.len();
-                let advice = if configured < *stanzas {
-                    "A smaller set would lock out a current reader: add the missing key(s) to `sealed.recipients` here (each other device shows its own under `git-remote-sealed info`) and retry. \
-                     If a key is gone for good (a lost device), re-run with --yes to record the smaller set; whoever held that key can then no longer read the vault"
-                } else {
-                    "A larger set is almost always a stale global entry; check `git config --show-origin --get-all sealed.recipients`, remove the extra key(s), and retry (a key that does belong can be enrolled after the upgrade)"
-                };
-                write!(
-                    f,
-                    "refusing to upgrade: this device would record {configured} recipient(s):\n{}\n\
-                     but the vault's manifest is encrypted to {stanzas} X25519 key(s). {advice}",
-                    bullet_list(would_record)
-                )
-            }
-            WriteError::UpgradeCountUnknown {
-                would_record,
-                stanzas,
-            } => write!(
-                f,
-                "cannot check the recipient set: the vault's manifest is encrypted to {} X25519 key(s) and {} recipient stanza(s) of another type, so the set size cannot be determined from the ciphertext. \
-                 This device would record {} recipient(s):\n{}\n\
-                 If that is exactly the set every device uses, re-run with --yes",
-                stanzas.x25519(),
-                stanzas.other(),
-                would_record.len(),
-                bullet_list(would_record)
             ),
             WriteError::ShallowRepository => write!(
                 f,
@@ -392,34 +356,35 @@ pub struct PushReport {
     pub warnings: Vec<String>,
 }
 
-/// Writer-local policy (§4.2 threshold) and what this device knows about
-/// recipients. The set a write encrypts to comes from the manifest (§5,
-/// §8); these fields only feed vault initialization, the legacy-config
-/// consistency check, and the §9.2 upgrade.
+/// Writer-local policy (§4.2 threshold) and this device's own keys. The
+/// set a write encrypts to comes from the manifest (§5, §8); the own keys
+/// feed vault initialization, `revoke`'s confirmation, and `rekey`.
 pub struct WriterConfig {
-    /// This device's own identities' recipients: what a vault-initializing
-    /// write declares, and what `revoke` protects with `--yes`.
+    /// This device's own identities' recipients.
     pub own_recipients: Vec<Recipient>,
-    /// The legacy `sealed.recipients` list (see `settings`).
-    pub legacy_recipients: Vec<Recipient>,
     pub chunk_bytes: u64,
 }
 
 impl WriterConfig {
     /// The set this device declares when it initializes a vault (§8: "a
-    /// vault-initializing write declares the set it encrypts to") — its own
-    /// recipients, each once.
-    pub fn init_set(&self) -> Vec<Recipient> {
-        dedup(self.own_recipients.iter().cloned())
+    /// vault-initializing write declares the set it encrypts to"): its own
+    /// post-quantum recipients when it has any (the rekey ADR), else its
+    /// classic ones — one kind either way (§5: no mixing), each once.
+    pub fn init_set(&self) -> (Vec<Recipient>, Kind) {
+        let kind = if self.own_recipients.iter().any(|r| r.kind() == Kind::Pq) {
+            Kind::Pq
+        } else {
+            Kind::X25519
+        };
+        (self.own_of_kind(kind), kind)
     }
 
-    /// §9.2: the set an upgrade records — own recipients plus the legacy
-    /// list, each once, own first.
-    pub fn upgrade_set(&self) -> Vec<Recipient> {
+    /// This device's own recipients of one kind, each once.
+    pub fn own_of_kind(&self, kind: Kind) -> Vec<Recipient> {
         dedup(
             self.own_recipients
                 .iter()
-                .chain(self.legacy_recipients.iter())
+                .filter(|r| r.kind() == kind)
                 .cloned(),
         )
     }
@@ -430,29 +395,23 @@ fn dedup(recipients: impl Iterator<Item = Recipient>) -> Vec<Recipient> {
     recipients.filter(|r| seen.insert(r.to_string())).collect()
 }
 
-fn bullet_list(items: &[String]) -> String {
-    items
-        .iter()
-        .map(|i| format!("    {i}"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// A declared set as age recipients, in its (bytewise) order (§5: a writer
 /// learns whom to encrypt to from the manifest it validated — or from that
 /// set changed per §9.1).
 pub(crate) fn recipients_of(set: &BTreeSet<String>) -> Result<Vec<Recipient>, WriteError> {
     use std::str::FromStr;
     set.iter()
-        .map(|r| Recipient::from_str(r).map_err(|_| WriteError::UnsupportedRecipient(r.clone())))
+        .map(|r| {
+            Recipient::from_str(r)
+                .map_err(|_| WriteError::UnsupportedRecipient(crate::keys::fingerprint(r)))
+        })
         .collect()
 }
 
-/// §5/§8: what every write but the §9.2 upgrade meets on a pre-recipient
-/// vault — with what that upgrade would record, so the user can judge it.
-pub(crate) fn pre_recipient_refusal(p: &Prepared, cfg: &WriterConfig) -> WriteError {
+/// §5/§8: what every write but the §9.3 replacement meets on a
+/// pre-recipient vault.
+pub(crate) fn pre_recipient_refusal(p: &Prepared) -> WriteError {
     WriteError::PreRecipientVault {
-        would_record: cfg.upgrade_set().iter().map(ToString::to_string).collect(),
         stanzas: p.manifest_stanzas().cloned(),
     }
 }
@@ -460,68 +419,16 @@ pub(crate) fn pre_recipient_refusal(p: &Prepared, cfg: &WriterConfig) -> WriteEr
 /// What a push against an existing vault must establish before it
 /// allocates anything: §7.3 (read-only against unknown lines) and §5/§8
 /// (no push to a pre-recipient vault). Returns the set to encrypt to — the
-/// manifest's. The caller runs `check_legacy_config` against it.
-pub(crate) fn writable_set(p: &Prepared, cfg: &WriterConfig) -> Result<Vec<Recipient>, WriteError> {
+/// manifest's.
+pub(crate) fn writable_set(p: &Prepared) -> Result<Vec<Recipient>, WriteError> {
     if p.writer_must_be_read_only() {
         return Err(WriteError::ReadOnlyVault);
     }
     let m = p.manifest();
     if m.is_pre_recipient() {
-        return Err(pre_recipient_refusal(p, cfg));
+        return Err(pre_recipient_refusal(p));
     }
     recipients_of(&m.recipients)
-}
-
-/// Which write is judging the legacy list: it decides what the list may
-/// name and what the refusal advises.
-#[derive(Debug, Clone)]
-pub(crate) enum LegacyCheck {
-    /// A vault-initializing push (§8): the set is this device's own keys,
-    /// so a configured other key cannot be in it yet.
-    Init,
-    /// Any write to an existing vault: a push, a compaction, an enroll.
-    Existing,
-    /// A revoke of the key: a list still naming it is one step behind, not
-    /// stale — the revoke proceeds and the warning says to remove it.
-    Revoke(String),
-}
-
-/// `sealed.recipients` is not an input any more, but it is not ignored
-/// blindly either: a key it names that the generation being written will
-/// not have is refused (the user meant to have it; `enroll` is how — and
-/// an `enroll` of that very key passes, since `declared` is the new set),
-/// and a list the vault covers just earns a reminder to remove it. The
-/// reminder is returned, not printed: writes retry, and the user should
-/// read it once.
-pub(crate) fn check_legacy_config(
-    declared: &BTreeSet<String>,
-    cfg: &WriterConfig,
-    check: LegacyCheck,
-) -> Result<Option<String>, WriteError> {
-    if cfg.legacy_recipients.is_empty() {
-        return Ok(None);
-    }
-    let mut names_revoked = None;
-    for r in &cfg.legacy_recipients {
-        let key = r.to_string();
-        if declared.contains(&key) {
-            continue;
-        }
-        if matches!(&check, LegacyCheck::Revoke(revoked) if *revoked == key) {
-            names_revoked = Some(key);
-            continue;
-        }
-        return Err(WriteError::StaleRecipientConfig {
-            key,
-            new_vault: matches!(check, LegacyCheck::Init),
-        });
-    }
-    Ok(Some(match names_revoked {
-        Some(key) => format!(
-            "sealed.recipients still names {key}, the key being revoked; remove it from config or the next write is refused: git config --show-origin --get-all sealed.recipients"
-        ),
-        None => "sealed.recipients is ignored since 0.3.0 (the vault's manifest declares its recipients; use `git-remote-sealed enroll` to add one); remove it from config: git config --show-origin --get-all sealed.recipients".to_owned(),
-    }))
 }
 
 /// One update after resolving its source: the new object and its type.
@@ -684,14 +591,21 @@ impl Ctx<'_> {
         // this device's own recipient(s); a recovery key is enrolled
         // afterwards (§9.1). At least one is guaranteed by the identity
         // file, but the rule is the format's, so it is asserted here.
-        let recipients = self.cfg.init_set();
+        let (recipients, kind) = self.cfg.init_set();
         if recipients.is_empty() {
             return Err(WriteError::EmptyRecipientSet);
         }
         let declared: BTreeSet<String> = recipients.iter().map(ToString::to_string).collect();
-        let warnings: Vec<String> = check_legacy_config(&declared, self.cfg, LegacyCheck::Init)?
-            .into_iter()
-            .collect();
+        // The user's decision on 2026-12-03: a new classic vault is allowed,
+        // with a word about the post-quantum way.
+        let warnings: Vec<String> = match kind {
+            Kind::X25519 => vec![
+                "this new vault uses a classic X25519 key, which a future quantum computer could break. \
+                 For a post-quantum vault: `git-remote-sealed keygen`, then `git-remote-sealed rekey` with every device's new key"
+                    .to_owned(),
+            ],
+            Kind::Pq => Vec::new(),
+        };
 
         let scratch = self.vault.scratch_dir()?;
         let bundle = bundling::create(
@@ -738,7 +652,8 @@ impl Ctx<'_> {
                 &scratch,
             )?;
             let manifest = Manifest {
-                format: crate::keys::Kind::X25519.version(),
+                // §5: the lowest version the set's type allows.
+                format: kind.version(),
                 object_format: of,
                 vault_id: fresh_vault_id(),
                 counter: 1,
@@ -820,14 +735,11 @@ impl Ctx<'_> {
         resolved: &[Resolved],
         p: &Prepared,
     ) -> Result<Attempt, WriteError> {
-        // §7.3 read-only, §5/§8 pre-recipient refusal, legacy-config check;
-        // the set to encrypt to is the manifest's (§8 "Recipient set").
-        let recipients = writable_set(p, self.cfg)?;
+        // §7.3 read-only, §5/§8 pre-recipient refusal; the set to encrypt
+        // to is the manifest's (§8 "Recipient set").
+        let recipients = writable_set(p)?;
         let m = p.manifest();
-        let warnings: Vec<String> =
-            check_legacy_config(&m.recipients, self.cfg, LegacyCheck::Existing)?
-                .into_iter()
-                .collect();
+        let warnings: Vec<String> = Vec::new();
         // §8 preamble: object format equality.
         if self.local_format != m.object_format.as_str() {
             return Err(WriteError::ObjectFormatMismatch {

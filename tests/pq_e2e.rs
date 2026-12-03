@@ -1,0 +1,500 @@
+//! Format version 3 (FORMAT.md §5, §9.3, §10) end to end: post-quantum
+//! vaults written and read through real `git push` / `git fetch` and the
+//! subcommands, and the forgeries `spec/protocol.qnt` names (README,
+//! "Format version 3"), each planted by hand the way a forger holding a
+//! broken classic key would build it.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::*;
+use sealed::crypt::{self, PQ_TAG};
+use sealed::keys::{Identity, Recipient};
+use sealed::manifest::{Manifest, ObjectFormat};
+
+fn rev(repo: &Path, r: &str) -> String {
+    git(repo, &["rev-parse", "--verify", r]).trim().to_owned()
+}
+
+fn stdout_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Two devices, A and B, on one vault, moved from classic keys to
+/// post-quantum ones the way the rekey ADR describes: both had classic
+/// keys, both ran keygen (here: an appended post-quantum identity), and A
+/// rekeyed with B's new key.
+struct Migrated {
+    scratch: PathBuf,
+    remote: VaultRemote,
+    a_classic: Identity,
+    a_pq: Identity,
+    b_pq: Identity,
+    id_a: PathBuf,
+    id_b: PathBuf,
+    src_a: SourceRepo,
+    clone_b: PathBuf,
+    /// What `rekey` printed.
+    rekey_out: String,
+}
+
+impl Migrated {
+    fn new(tag: &str) -> Migrated {
+        let scratch = scratch(tag);
+        let remote = VaultRemote::init(scratch.join("vault.git"));
+        let (a_classic, b_classic) = (Identity::generate_x25519(), Identity::generate_x25519());
+        let id_a = identities_file(&scratch, "a.txt", &[&a_classic]);
+        let id_b = identities_file(&scratch, "b.txt", &[&b_classic]);
+        let src_a = SourceRepo::init_on(scratch.join("a"), "sha1", "main");
+        src_a.add_remote("origin", &remote.sealed_url());
+        src_a.commit_file("note.md", "one\n", "first");
+        let push = sealed_git(&src_a.dir, &["push", "-q", "origin", "main"], &id_a, &[]);
+        assert_ok(&push, "init push");
+        let enroll = cli(
+            &src_a.dir,
+            &id_a,
+            &["enroll", &b_classic.to_public().to_string(), "origin"],
+        );
+        assert_ok(&enroll, "enroll b");
+        let clone = sealed_git(
+            &scratch,
+            &["clone", "-q", &remote.sealed_url(), "b"],
+            &id_b,
+            &[],
+        );
+        assert_ok(&clone, "clone as b");
+
+        // keygen on each device: the post-quantum key joins the classic one.
+        let (a_pq, b_pq) = (Identity::generate_pq(), Identity::generate_pq());
+        identities_file(&scratch, "a.txt", &[&a_classic, &a_pq]);
+        identities_file(&scratch, "b.txt", &[&b_classic, &b_pq]);
+        let b_key = scratch.join("b-pq.pub");
+        std::fs::write(&b_key, format!("# b\n{}\n", b_pq.to_public())).expect("write key");
+
+        let rekey = cli(
+            &src_a.dir,
+            &id_a,
+            &["rekey", "--yes", b_key.to_str().expect("utf8"), "origin"],
+        );
+        assert_ok(&rekey, "rekey --yes");
+        Migrated {
+            clone_b: scratch.join("b"),
+            scratch,
+            remote,
+            a_classic,
+            a_pq,
+            b_pq,
+            id_a,
+            id_b,
+            src_a,
+            rekey_out: stdout_of(&rekey),
+        }
+    }
+
+    fn manifest(&self) -> Manifest {
+        self.remote.manifest("main", &self.a_pq)
+    }
+
+    fn fetch_a(&self, remote: &str) -> std::process::Output {
+        sealed_git(&self.src_a.dir, &["fetch", "-q", remote], &self.id_a, &[])
+    }
+
+    /// The pin line `info` prints for A.
+    fn pinned_a(&self) -> String {
+        let out = cli(&self.src_a.dir, &self.id_a, &["info", "origin"]);
+        stdout_of(&out)
+            .lines()
+            .find(|l| l.starts_with("pinned:"))
+            .expect("a pin")
+            .to_owned()
+    }
+
+    /// The forger's generation, built on what the real tip shows: the same
+    /// vault identity and refs, a counter above it, a fresh `-full` bundle.
+    /// `stanzas` are the keys it can encrypt to (a broken classic key);
+    /// `declared` the `recipient` lines it writes; `format` the version it
+    /// claims. Published as the new tip.
+    fn forge(&self, format: u64, stanzas: &[Recipient], declared: &[String]) {
+        let real = self.manifest();
+        forge_on(
+            &self.remote,
+            &self.src_a,
+            &real,
+            format,
+            stanzas,
+            declared,
+            &self.scratch,
+        );
+    }
+}
+
+fn forge_on(
+    remote: &VaultRemote,
+    src: &SourceRepo,
+    real: &Manifest,
+    format: u64,
+    stanzas: &[Recipient],
+    declared: &[String],
+    scratch: &Path,
+) {
+    let bundle = src.bundle(&scratch.join("forged.bundle"), &["--all"]);
+    let seq = real.seqfloor + 1;
+    let cipher = crypt::encrypt(stanzas, &bundle).expect("encrypt bundle");
+    let name = sealed::names::BundleName::new(seq, true, None).expect("name");
+    let mut files = vec![(name.to_string(), cipher.clone())];
+    add_hint_version(&mut files, format);
+    let m = Manifest {
+        format,
+        object_format: ObjectFormat::Sha1,
+        vault_id: real.vault_id.clone(),
+        counter: real.counter + 10,
+        seqfloor: seq,
+        recipients: declared.iter().cloned().collect(),
+        bundles: [(
+            seq,
+            sealed::manifest::BundleRecord {
+                seq,
+                full: true,
+                digest: sealed::sha256_hex(&cipher),
+                chunks: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        head: real.head.clone(),
+        refs: real.refs.clone(),
+    };
+    add_manifest_to(&mut files, stanzas, &m);
+    remote.commit(&files, "main");
+}
+
+// ===================== §9.3: the move =====================
+
+#[test]
+fn rekey_moves_a_vault_to_version_3_and_both_devices_keep_working() {
+    let mx = Migrated::new("pq-rekey");
+    // The plan came first, by fingerprint.
+    let text = &mx.rekey_out;
+    assert!(
+        text.contains(
+            "version 2, classic (X25519) -> version 3, post-quantum (ML-KEM-768 + X25519)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("remove 2 key(s)"), "{text}");
+    assert!(text.contains("add 2 key(s)"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "{}  post-quantum (this device)",
+            mx.a_pq.to_public().fingerprint()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("generations written before this stay version 2"),
+        "{text}"
+    );
+    assert!(!text.contains(&mx.b_pq.to_public().to_string()), "{text}");
+
+    // §5: version 3, post-quantum lines only, hint to match, and every file
+    // encrypted to post-quantum stanzas only.
+    let m = mx.manifest();
+    assert_eq!(m.format, 3);
+    let mut expected = vec![
+        mx.a_pq.to_public().to_string(),
+        mx.b_pq.to_public().to_string(),
+    ];
+    expected.sort();
+    assert_eq!(m.recipients.iter().cloned().collect::<Vec<_>>(), expected);
+    assert_eq!(mx.remote.file_bytes("main", "sealed-format"), b"3\n");
+    for name in mx.remote.files("main") {
+        if name != "sealed-format" {
+            let h = crypt::header_stanzas(&mx.remote.file_bytes("main", &name)).expect("header");
+            assert_eq!(
+                h.by_type,
+                [(PQ_TAG.to_owned(), 2)].into_iter().collect(),
+                "{name}"
+            );
+        }
+    }
+
+    // B reads it with its new key.
+    let out = sealed_git(&mx.clone_b, &["fetch", "-q", "origin"], &mx.id_b, &[]);
+    assert_ok(&out, "b fetches the rekeyed vault");
+    // A push keeps the version (§5), and B reads it.
+    let c2 = mx.src_a.commit_file("note.md", "two\n", "second");
+    assert_ok(
+        &sealed_git(
+            &mx.src_a.dir,
+            &["push", "-q", "origin", "main"],
+            &mx.id_a,
+            &[],
+        ),
+        "push to version 3",
+    );
+    let m = mx.manifest();
+    assert_eq!(
+        (m.format, m.refs["refs/heads/main"].as_str()),
+        (3, c2.as_str())
+    );
+    assert_ok(
+        &sealed_git(&mx.clone_b, &["fetch", "-q", "origin"], &mx.id_b, &[]),
+        "b fetches the push",
+    );
+    assert_eq!(rev(&mx.clone_b, "refs/remotes/origin/main"), c2);
+    // B's pin records version 3 once a read applied something. (A fetch
+    // with no new objects saves no pin: git sends no `fetch` command, and
+    // the helper persists the pin only after applying, §6 step 5.)
+    let info = stdout_of(&cli(&mx.clone_b, &mx.id_b, &["info", "origin"]));
+    assert!(info.contains("format 3"), "{info}");
+}
+
+#[test]
+fn a_new_vault_starts_post_quantum_when_the_device_has_both_kinds() {
+    // The rekey ADR: with both kinds in the identity file, a new vault
+    // starts with the post-quantum key; with only a classic one it is
+    // classic, with a warning (the user's decision on 2026-12-03).
+    let scratch = scratch("pq-init");
+    let (classic, pq) = (Identity::generate_x25519(), Identity::generate_pq());
+    for (name, ids, format) in [
+        ("both", vec![&classic, &pq], 3),
+        ("classic", vec![&classic], 2),
+    ] {
+        let remote = VaultRemote::init(scratch.join(format!("{name}.git")));
+        let id = identities_file(&scratch, &format!("{name}.txt"), &ids);
+        let src = SourceRepo::init_on(scratch.join(name), "sha1", "main");
+        src.add_remote("origin", &remote.sealed_url());
+        src.commit_file("note.md", "one\n", "first");
+        let out = sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id, &[]);
+        assert_ok(&out, name);
+        let m = remote.manifest("main", ids.last().expect("an identity"));
+        assert_eq!(m.format, format, "{name}");
+        assert_eq!(m.recipients.len(), 1, "{name}: one kind only");
+        let warned = stderr_of(&out).contains("this new vault uses a classic X25519 key");
+        assert_eq!(warned, format == 2, "{name}: {}", stderr_of(&out));
+    }
+}
+
+#[test]
+fn the_version_rules_bound_what_rekey_and_enroll_may_write() {
+    let mx = Migrated::new("pq-rules");
+    let tip = mx.remote.tip("main");
+    let classic = Identity::generate_x25519().to_public().to_string();
+    let other_pq = Identity::generate_pq().to_public().to_string();
+    let run = |args: &[&str]| {
+        let out = cli(&mx.src_a.dir, &mx.id_a, args);
+        assert!(!out.status.success(), "{args:?}");
+        stderr_of(&out)
+    };
+    // enroll keeps the version, so the key must be of the vault's kind.
+    let err = run(&["enroll", &classic, "origin"]);
+    assert!(err.contains("age does not mix the two"), "{err}");
+    assert!(err.contains("git-remote-sealed rekey"), "{err}");
+    // A vault never goes back to a lower version (§9.3).
+    let err = run(&["rekey", "--yes", &classic, "origin"]);
+    assert!(err.contains("never goes back to a lower version"), "{err}");
+    // One kind per set (§5).
+    let err = run(&["rekey", "--yes", &classic, &other_pq, "origin"]);
+    assert!(err.contains("more than one kind"), "{err}");
+    assert_eq!(mx.remote.tip("main"), tip, "nothing written");
+    // An equal set and version writes nothing.
+    let b = mx.b_pq.to_public().to_string();
+    let out = cli(&mx.src_a.dir, &mx.id_a, &["rekey", "--yes", &b, "origin"]);
+    assert_ok(&out, "equal rekey");
+    assert!(
+        stdout_of(&out).contains("nothing to do"),
+        "{}",
+        stdout_of(&out)
+    );
+    assert_eq!(mx.remote.tip("main"), tip);
+    // revoke takes the fingerprint `info` shows (a post-quantum key is too
+    // long to type).
+    let fp = mx.b_pq.to_public().fingerprint();
+    let out = cli(&mx.src_a.dir, &mx.id_a, &["revoke", &fp, "origin"]);
+    assert_ok(&out, "revoke by fingerprint");
+    assert!(
+        stdout_of(&out).contains(&format!("revoked {fp}")),
+        "{}",
+        stdout_of(&out)
+    );
+    assert_eq!(mx.manifest().recipients.len(), 1);
+
+    // A device without a post-quantum identity cannot rekey to one: it
+    // would lock itself out, and rekey never makes a key.
+    let scratch = scratch("pq-rules-nokey");
+    let lab_id = Identity::generate_x25519();
+    let id = identities_file(&scratch, "c.txt", &[&lab_id]);
+    let remote = VaultRemote::init(scratch.join("v.git"));
+    let src = SourceRepo::init_on(scratch.join("c"), "sha1", "main");
+    src.add_remote("origin", &remote.sealed_url());
+    src.commit_file("note.md", "one\n", "first");
+    assert_ok(
+        &sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id, &[]),
+        "classic init",
+    );
+    let out = cli(&src.dir, &id, &["rekey", &other_pq, "origin"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("Run `git-remote-sealed keygen` first"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+// ===================== §5 / §7.4 / §10: forgeries =====================
+
+#[test]
+fn a_device_pinned_at_version_3_refuses_a_classic_forgery_before_decrypting() {
+    // §10: A's classic key leaked and broke. The forger serves a version 2
+    // vault encrypted to it, and a version 3 one that claims a post-quantum
+    // set over the same classic stanza. A still holds the classic identity,
+    // and refuses both — as a version-rule violation, not the format
+    // regression a decrypted manifest would show: the stanza check ran
+    // first, and the classic identity was never offered (§5).
+    let mx = Migrated::new("pq-forge-pinned");
+    assert_ok(&mx.fetch_a("origin"), "a reads the real vault");
+    let pinned = mx.pinned_a();
+    assert!(pinned.contains("format 3"), "{pinned}");
+    let leaked = mx.a_classic.to_public();
+    let attacker = Identity::generate_pq().to_public().to_string();
+    let real = mx.manifest();
+    for (format, declared) in [(2, vec![leaked.to_string()]), (3, vec![attacker])] {
+        forge_on(
+            &mx.remote,
+            &mx.src_a,
+            &real,
+            format,
+            std::slice::from_ref(&leaked),
+            &declared,
+            &mx.scratch,
+        );
+        let out = mx.fetch_a("origin");
+        assert!(
+            !out.status.success(),
+            "forged version {format} must be refused"
+        );
+        let err = stderr_of(&out);
+        assert!(err.contains("invalid vault"), "{err}");
+        assert!(err.contains("encrypted to 1 X25519 key(s)"), "{err}");
+        assert!(!err.contains("format regressed"), "{err}");
+        assert_eq!(mx.pinned_a(), pinned, "the pin did not move");
+    }
+}
+
+#[test]
+fn a_url_not_bound_yet_meets_the_format_check() {
+    // Finding 6 in spec/README.md: through a URL spelling not bound yet the
+    // reader cannot know the version before decrypting, so it offers its
+    // classic identity and the version 2 forgery decrypts. The format check
+    // refuses it: the pin, found by the vault id inside, records 3.
+    let mx = Migrated::new("pq-forge-alias");
+    assert_ok(&mx.fetch_a("origin"), "a reads the real vault");
+    let leaked = mx.a_classic.to_public();
+    mx.forge(2, std::slice::from_ref(&leaked), &[leaked.to_string()]);
+    let alias = format!("sealed::file://{}", mx.remote.url());
+    git(&mx.src_a.dir, &["remote", "add", "alias", &alias]);
+    let out = mx.fetch_a("alias");
+    assert!(
+        !out.status.success(),
+        "the alias must not accept the forgery"
+    );
+    let err = stderr_of(&out);
+    assert!(err.contains("format regressed from 3 to 2"), "{err}");
+}
+
+#[test]
+fn a_forged_version_3_label_never_raises_a_version_2_pin() {
+    // §5: a manifest that breaks the version rules never advances the pin
+    // ("a forged `format 3` label could raise a version 2 device's pin and
+    // lock it out of its real vault"). The forgery declares a post-quantum
+    // key over a classic stanza — the lines-only rule would have taken it
+    // (note 5d). And no repair reads through it.
+    let scratch = scratch("pq-forge-label");
+    let (a, b) = (Identity::generate_x25519(), Identity::generate_x25519());
+    let id_a = identities_file(&scratch, "a.txt", &[&a]);
+    let remote = VaultRemote::init(scratch.join("vault.git"));
+    let src = SourceRepo::init_on(scratch.join("a"), "sha1", "main");
+    src.add_remote("origin", &remote.sealed_url());
+    src.commit_file("note.md", "one\n", "first");
+    assert_ok(
+        &sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id_a, &[]),
+        "init",
+    );
+    assert_ok(
+        &cli(
+            &src.dir,
+            &id_a,
+            &["enroll", &b.to_public().to_string(), "origin"],
+        ),
+        "enroll b",
+    );
+    assert_ok(
+        &sealed_git(&src.dir, &["fetch", "-q", "origin"], &id_a, &[]),
+        "a reads",
+    );
+    let real_tip = remote.tip("main");
+    let real = remote.manifest("main", &a);
+    let attacker = Identity::generate_pq().to_public().to_string();
+    forge_on(
+        &remote,
+        &src,
+        &real,
+        3,
+        &[a.to_public()],
+        &[attacker],
+        &scratch,
+    );
+    let forged_tip = remote.tip("main");
+
+    let out = sealed_git(&src.dir, &["fetch", "-q", "origin"], &id_a, &[]);
+    assert!(!out.status.success());
+    let err = stderr_of(&out);
+    assert!(err.contains("invalid vault"), "{err}");
+    assert!(err.contains("encrypted to 1 X25519 key(s)"), "{err}");
+    let info = stdout_of(&cli(&src.dir, &id_a, &["info", "origin"]));
+    assert!(info.contains("format 2"), "{info}");
+
+    // §5: "A repair MUST NOT read through a violation of the version rules."
+    let out = cli(&src.dir, &id_a, &["compact", "--repair", "origin"]);
+    assert!(!out.status.success(), "repair must refuse");
+    assert!(
+        stderr_of(&out).contains("invalid vault"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(remote.tip("main"), forged_tip, "nothing written");
+
+    // The real vault, served again, still reads: the pin was not raised.
+    remote.set_branch("main", &real_tip);
+    assert_ok(
+        &sealed_git(&src.dir, &["fetch", "-q", "origin"], &id_a, &[]),
+        "the real vault reads",
+    );
+}
+
+#[test]
+fn first_contact_holding_a_classic_identity_is_the_documented_limit() {
+    // §10: "A device without a pin — a fresh clone, or after §7.5's discard
+    // — that still holds a classic identity accepts it. Removing classic
+    // identities from every device once its vaults are all version 3
+    // closes that."
+    let mx = Migrated::new("pq-forge-first");
+    let leaked = mx.a_classic.to_public();
+    mx.forge(2, std::slice::from_ref(&leaked), &[leaked.to_string()]);
+    let clone = |name: &str, id: &Path| {
+        sealed_git(
+            &mx.scratch,
+            &["clone", "-q", &mx.remote.sealed_url(), name],
+            id,
+            &[],
+        )
+    };
+    assert_ok(&clone("fresh-classic", &mx.id_a), "the limit: accepted");
+    let pq_only = identities_file(&mx.scratch, "a-pq.txt", &[&mx.a_pq]);
+    let out = clone("fresh-pq", &pq_only);
+    assert!(
+        !out.status.success(),
+        "without the classic identity the forgery cannot be opened"
+    );
+}

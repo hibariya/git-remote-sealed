@@ -1,7 +1,7 @@
 //! Claim-backed end-to-end tests for the recipient set declared in the
-//! manifest (§5, §7.2 `recipient`, §8 "Recipient set", §9.1, §9.2): Rust
+//! manifest (§5, §7.2 `recipient`, §8 "Recipient set", §9.1, §9.3): Rust
 //! writes the vaults through REAL `git push` and the `enroll` / `revoke` /
-//! `upgrade` subcommands, and the checks run through real `git clone` /
+//! `rekey` subcommands, and the checks run through real `git clone` /
 //! `git fetch` driving the built binary, hand-planted vault commits, and a
 //! committed vault written by the released 0.2.1 code
 //! (`tests/fixtures/pre-recipient-vault/`).
@@ -12,7 +12,7 @@ use std::path::Path;
 
 use common::*;
 use sealed::crypt;
-use sealed::keys::Identity;
+use sealed::keys::{fingerprint, Identity};
 use sealed::manifest::{BundleRecord, Manifest, ObjectFormat};
 
 fn rev(repo: &Path, r: &str) -> String {
@@ -272,7 +272,7 @@ fn enroll_makes_the_whole_history_readable_by_the_new_key_alone() {
 
     let text = lab.enroll_ok(&src.dir, &second.to_public());
     assert!(
-        text.contains(&format!("enrolled {}", second.to_public())),
+        text.contains(&format!("enrolled {}", second.to_public().fingerprint())),
         "{text}"
     );
     assert!(text.contains("encrypted to 2 recipient(s)"), "{text}");
@@ -316,7 +316,10 @@ fn enroll_is_idempotent() {
     let tip = lab.remote.tip("main");
     let text = lab.enroll_ok(&src.dir, &second.to_public());
     assert!(
-        text.contains(&format!("{} is already a recipient", second.to_public())),
+        text.contains(&format!(
+            "{} is already a recipient",
+            second.to_public().fingerprint()
+        )),
         "{text}"
     );
     assert!(text.contains("nothing to do"), "{text}");
@@ -359,7 +362,7 @@ fn revoke_locks_the_removed_key_out_of_the_new_snapshot() {
     let out = cli(&src.dir, &lab.id_file, &["revoke", &own, "origin"]);
     assert!(!out.status.success());
     assert!(
-        stderr_of(&out).contains(&format!("revoke --yes {own}")),
+        stderr_of(&out).contains(&format!("revoke --yes {}", fingerprint(&own))),
         "{}",
         stderr_of(&out)
     );
@@ -515,11 +518,12 @@ impl Fixture021 {
 }
 
 #[test]
-fn a_zero_two_one_vault_reads_but_refuses_pushes_until_upgraded() {
-    // §5/§8: "A writer MUST NOT push to such a vault; the only write
-    // allowed against it is the upgrade of §9.2 ... Readers handle it as
-    // any other manifest." The refusal shows the set this device would
-    // record, both counts, and the command to run.
+fn a_zero_two_one_vault_reads_but_refuses_writes_until_rekeyed() {
+    // §5/§8: "A writer MUST NOT push to such a vault; the only writes
+    // allowed against it are the upgrade of §9.2 and the set replacement
+    // of §9.3 ... Readers handle it as any other manifest." This tool
+    // offers §9.3 (`rekey`); the refusal says so, with the ciphertext's
+    // count, so the user knows how many keys to name.
     let fx = Fixture021::restore("r-021-push");
     assert!(fx.manifest().is_pre_recipient());
     let dest = fx.clone_ok(&fx.id_a, "clone-a");
@@ -535,22 +539,15 @@ fn a_zero_two_one_vault_reads_but_refuses_pushes_until_upgraded() {
         err.contains("written before recipients were recorded"),
         "{err}"
     );
-    assert!(err.contains("`git-remote-sealed upgrade`"), "{err}");
-    assert!(err.contains("would record 1 recipient(s)"), "{err}");
-    assert!(err.contains(&fx.key_a), "{err}");
+    assert!(
+        err.contains("`git-remote-sealed rekey <key-or-file>...`"),
+        "{err}"
+    );
     assert!(err.contains("encrypted to 2 X25519 key(s)"), "{err}");
     assert_eq!(fx.remote.tip("main"), tip, "nothing was written");
 
-    // With the legacy list configured, the would-be set shows both keys.
-    git(&dest, &["config", "sealed.recipients", &fx.key_b]);
-    let out = sealed_git(&dest, &["push", "-q", "origin", "main"], &fx.id_a, &[]);
-    assert!(!out.status.success());
-    let err = stderr_of(&out);
-    assert!(err.contains("would record 2 recipient(s)"), "{err}");
-    assert!(err.contains(&fx.key_b), "{err}");
-
     // §9.1's verbs are writes too: refused the same way, in words that fit
-    // them (nobody pushed). Only `upgrade` fits.
+    // them (nobody pushed).
     for args in [
         vec!["enroll", &fx.key_b, "origin"],
         vec!["revoke", "--yes", &fx.key_b, "origin"],
@@ -565,11 +562,14 @@ fn a_zero_two_one_vault_reads_but_refuses_pushes_until_upgraded() {
             ),
             "{args:?}: {err}"
         );
-        assert!(
-            err.contains("the only write it accepts is `git-remote-sealed upgrade`"),
-            "{args:?}: {err}"
-        );
+        assert!(err.contains("git-remote-sealed rekey"), "{args:?}: {err}");
     }
+    // `upgrade` is gone, and says what replaced it (the drop-upgrade ADR).
+    let out = cli(&dest, &fx.id_a, &["upgrade", "origin"]);
+    assert!(!out.status.success());
+    let err = stderr_of(&out);
+    assert!(err.contains("`upgrade` was removed in 0.4.0"), "{err}");
+    assert!(err.contains("git-remote-sealed rekey"), "{err}");
     assert_eq!(fx.remote.tip("main"), tip);
     // `info` says what is (not) recorded.
     let out = cli(&dest, &fx.id_a, &["info", "origin"]);
@@ -577,7 +577,7 @@ fn a_zero_two_one_vault_reads_but_refuses_pushes_until_upgraded() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
         text.contains(
-            "recipients: not recorded in this vault yet (run `git-remote-sealed upgrade`)"
+            "recipients: not recorded in this vault yet (record them with `git-remote-sealed rekey`)"
         ),
         "{text}"
     );
@@ -612,7 +612,7 @@ fn hand_built_pre_recipient_generation_is_refused_for_writes_only() {
     let out = sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id_file, &[]);
     assert!(!out.status.success());
     let err = stderr_of(&out);
-    assert!(err.contains("`git-remote-sealed upgrade`"), "{err}");
+    assert!(err.contains("git-remote-sealed rekey"), "{err}");
     assert!(err.contains("encrypted to 1 X25519 key(s)"), "{err}");
     let out = sealed_git(
         &scratch,
@@ -624,34 +624,53 @@ fn hand_built_pre_recipient_generation_is_refused_for_writes_only() {
     assert_eq!(rev(&scratch.join("clone"), "refs/heads/main"), c1);
 }
 
-// ===================== §9.2 upgrade =====================
+// ===================== §9.3 rekey on a pre-recipient vault =====================
 
 #[test]
-fn upgrade_records_a_matching_set_then_pushes_resume() {
-    // §9.2: the recorded set = own identities' recipients + the legacy
-    // `sealed.recipients`; its size MUST equal the manifest ciphertext's
-    // X25519 stanza count (2 here); the upgrade is a compaction (a zero-ref
-    // vault would become manifest-only); idempotent afterwards. The keys
-    // are printed in full.
-    let fx = Fixture021::restore("r-021-upgrade");
+fn rekey_records_the_keys_of_a_pre_recipient_vault_then_pushes_resume() {
+    // The drop-upgrade ADR: `rekey` records the key list of an old vault in
+    // `upgrade`'s place. §9.3: the set is named in full (this device's key
+    // added), shown by fingerprint before anything is written; with classic
+    // keys the vault stays version 2; idempotent afterwards.
+    let fx = Fixture021::restore("r-021-rekey");
     let dest = fx.clone_ok(&fx.id_a, "clone-a");
-    git(&dest, &["config", "sealed.recipients", &fx.key_b]);
-    let out = cli(&dest, &fx.id_a, &["upgrade", "origin"]);
-    assert_ok(&out, "upgrade");
+    let tip = fx.remote.tip("main");
+    let (fp_a, fp_b) = (fingerprint(&fx.key_a), fingerprint(&fx.key_b));
+
+    // Without --yes: the plan, nothing written.
+    let out = cli(&dest, &fx.id_a, &["rekey", &fx.key_b, "origin"]);
+    assert_ok(&out, "rekey plan");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("upgraded"), "{text}");
-    assert!(text.contains("encrypted to 2 recipient(s)"), "{text}");
+    assert!(text.contains("version 2, classic (X25519)"), "{text}");
+    assert!(text.contains("add 2 key(s)"), "{text}");
     assert!(
-        text.contains(&format!("{} (this device)", fx.key_a)),
+        text.contains(&format!("{fp_a}  classic (this device)")),
         "{text}"
     );
-    assert!(text.contains(&fx.key_b), "{text}");
-    assert!(text.contains("one -full bundle at sequence 3"), "{text}");
+    assert!(text.contains(&format!("{fp_b}  classic")), "{text}");
+    assert!(
+        text.contains("this vault has not recorded its keys; it is encrypted to 2 key(s) now"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Nothing written. Run again with --yes"),
+        "{text}"
+    );
+    assert!(!text.contains(&fx.key_b), "keys by fingerprint: {text}");
+    assert_eq!(fx.remote.tip("main"), tip);
+    assert!(fx.manifest().is_pre_recipient());
 
+    let out = cli(&dest, &fx.id_a, &["rekey", "--yes", &fx.key_b, "origin"]);
+    assert_ok(&out, "rekey --yes");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("rekeyed origin"), "{text}");
+    assert!(text.contains("encrypted to 2 recipient(s)"), "{text}");
+    assert!(text.contains("one -full bundle at sequence 3"), "{text}");
     let m = fx.manifest();
     let mut expected = vec![fx.key_a.clone(), fx.key_b.clone()];
     expected.sort();
     assert_eq!(m.recipients.iter().cloned().collect::<Vec<_>>(), expected);
+    assert_eq!(m.format, 2, "classic keys keep version 2");
     assert_eq!(seqs(&m), vec![(3, true)]);
     assert_eq!(m.counter, 3);
     assert_eq!(m.refs.len(), 2);
@@ -660,75 +679,62 @@ fn upgrade_records_a_matching_set_then_pushes_resume() {
     }
     assert_eq!(fx.remote.commit_count("main"), 1);
 
-    // Idempotent.
-    let out = cli(&dest, &fx.id_a, &["upgrade", "origin"]);
-    assert_ok(&out, "second upgrade");
+    // §9.3: an equal set and version writes nothing.
+    let out = cli(&dest, &fx.id_a, &["rekey", "--yes", &fx.key_b, "origin"]);
+    assert_ok(&out, "second rekey");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("already records 2 recipients; nothing to do"),
+        text.contains("already has exactly these 2 key(s) at this version; nothing to do"),
         "{text}"
     );
     assert_eq!(fx.manifest().counter, 3);
 
-    // A later push works; the stale legacy list (all in the manifest) only
-    // warns.
+    // A later push works and carries the set (§8)...
     let src = SourceRepo { dir: dest.clone() };
     let c3 = src.commit_file("note.md", "three\n", "third");
     let out = sealed_git(&dest, &["push", "-q", "origin", "main"], &fx.id_a, &[]);
-    assert_ok(&out, "push after the upgrade");
-    assert!(
-        stderr_of(&out).contains("sealed.recipients is ignored since 0.3.0"),
-        "{}",
-        stderr_of(&out)
-    );
+    assert_ok(&out, "push after the rekey");
     let m = fx.manifest();
     assert_eq!(m.refs["refs/heads/main"], c3);
     assert_eq!(seqs(&m), vec![(3, true), (4, false)]);
     assert_eq!(m.recipients.len(), 2, "carried unchanged (§8)");
     // ...and a device holding only the second key reads all of it.
     let out = fx.clone_as(&fx.id_b, "clone-b");
-    assert_ok(&out, "clone as b after the upgrade");
+    assert_ok(&out, "clone as b after the rekey");
     assert_eq!(rev(&fx.scratch.join("clone-b"), "refs/heads/main"), c3);
     let out = cli(&fx.scratch.join("clone-b"), &fx.id_b, &["info"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains(&format!("recipients: {} (this device)", fx.key_b)),
+        text.contains(&format!("recipients: {fp_b}  classic (this device)")),
         "{text}"
     );
 }
 
 #[test]
-fn upgrade_refuses_a_smaller_set_reporting_both_counts() {
-    // §9.2: "A smaller set would lock out a current reader."
+fn rekey_to_fewer_keys_names_both_counts() {
+    // §9.3: "When the old manifest ciphertext's recipient stanza count can
+    // be determined and the new set is smaller, implementations MUST refuse
+    // unless the user confirms explicitly, and the confirmation MUST be
+    // told both counts and that the left-out keys can no longer read the
+    // result." Here the plan tells them, and --yes is the confirmation.
+    // The lost-device case: device B is gone, its key with it.
     let fx = Fixture021::restore("r-021-smaller");
     let dest = fx.clone_ok(&fx.id_a, "clone-a");
     let tip = fx.remote.tip("main");
-    let out = cli(&dest, &fx.id_a, &["upgrade", "origin"]);
-    assert!(!out.status.success());
-    let err = stderr_of(&out);
-    assert!(err.contains("would record 1 recipient(s)"), "{err}");
-    assert!(err.contains(&fx.key_a), "{err}");
-    assert!(err.contains("encrypted to 2 X25519 key(s)"), "{err}");
-    assert!(err.contains("lock out a current reader"), "{err}");
-    assert!(err.contains("re-run with --yes"), "{err}");
+    let smaller = "The vault is encrypted to 2 key(s) now and the new list has 1: the 1 left out can no longer read what this writes.";
+    let out = cli(&dest, &fx.id_a, &["rekey", "origin"]);
+    assert_ok(&out, "rekey plan");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(smaller), "{text}");
+    assert!(text.contains("Nothing written"), "{text}");
     assert_eq!(fx.remote.tip("main"), tip);
     assert!(fx.manifest().is_pre_recipient());
 
-    // §9.2: "It MUST be refused unless the user confirms it explicitly,
-    // and the confirmation MUST be told both counts and that the
-    // unrecorded keys can no longer read the result." The lost-device
-    // case: device B is gone, its key with it.
-    let out = cli(&dest, &fx.id_a, &["upgrade", "--yes", "origin"]);
-    assert_ok(&out, "upgrade --yes with a smaller set");
+    let out = cli(&dest, &fx.id_a, &["rekey", "--yes", "origin"]);
+    assert_ok(&out, "rekey --yes with a smaller set");
     let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(smaller), "the plan is shown first: {text}");
     assert!(text.contains("encrypted to 1 recipient(s)"), "{text}");
-    let err = stderr_of(&out);
-    assert!(
-        err.contains(
-            "recorded 1 recipient(s) for a vault that was encrypted to 2: the 1 key(s) not recorded can no longer read it"
-        ),
-        "{err}"
-    );
     let m = fx.manifest();
     assert_eq!(m.recipients.iter().collect::<Vec<_>>(), vec![&fx.key_a]);
     assert!(
@@ -739,48 +745,10 @@ fn upgrade_refuses_a_smaller_set_reporting_both_counts() {
 }
 
 #[test]
-fn upgrade_refuses_a_larger_set_reporting_both_counts() {
-    // §9.2: "a larger set is just as invalid — it is almost always a stale
-    // configuration, and recording it would make the mistake the vault's
-    // truth."
-    let fx = Fixture021::restore("r-021-larger");
-    let dest = fx.clone_ok(&fx.id_a, "clone-a");
-    let stale = Identity::generate_x25519().to_public().to_string();
-    git(&dest, &["config", "--add", "sealed.recipients", &fx.key_b]);
-    git(&dest, &["config", "--add", "sealed.recipients", &stale]);
-    let tip = fx.remote.tip("main");
-    let out = cli(&dest, &fx.id_a, &["upgrade", "origin"]);
-    assert!(!out.status.success());
-    let err = stderr_of(&out);
-    assert!(err.contains("would record 3 recipient(s)"), "{err}");
-    assert!(err.contains(&stale), "{err}");
-    assert!(err.contains("encrypted to 2 X25519 key(s)"), "{err}");
-    assert!(err.contains("stale global entry"), "{err}");
-    assert!(
-        err.contains("git config --show-origin --get-all sealed.recipients"),
-        "{err}"
-    );
-    assert_eq!(fx.remote.tip("main"), tip);
-    assert!(fx.manifest().is_pre_recipient());
-    // No confirmation records a larger set: --yes is for the lost-device
-    // case (a smaller set) and the undeterminable count, not for this.
-    let out = cli(&dest, &fx.id_a, &["upgrade", "--yes", "origin"]);
-    assert!(
-        !out.status.success(),
-        "a larger set is refused with --yes too"
-    );
-    assert!(
-        stderr_of(&out).contains("would record 3 recipient(s)"),
-        "{}",
-        stderr_of(&out)
-    );
-    assert!(fx.manifest().is_pre_recipient());
-}
-
-#[test]
-fn zero_ref_pre_recipient_vault_upgrades_to_a_manifest_only_generation() {
-    // §9.2: "(a zero-ref vault upgrades to a manifest-only generation)".
-    let scratch = scratch("r-upgrade-zero");
+fn zero_ref_pre_recipient_vault_rekeys_to_a_manifest_only_generation() {
+    // §9.3: "Everything else in §9 is unchanged (a zero-ref vault gets a
+    // manifest-only generation)."
+    let scratch = scratch("r-rekey-zero");
     let identity = Identity::generate_x25519();
     let id_file = identity_file(&scratch, &identity);
     let remote = VaultRemote::init(scratch.join("vault.git"));
@@ -802,8 +770,8 @@ fn zero_ref_pre_recipient_vault_upgrades_to_a_manifest_only_generation() {
     let src = SourceRepo::init(scratch.join("src"), "sha1");
     src.add_remote("origin", &remote.sealed_url());
 
-    let out = cli(&src.dir, &id_file, &["upgrade", "origin"]);
-    assert_ok(&out, "upgrade of a zero-ref vault");
+    let out = cli(&src.dir, &id_file, &["rekey", "--yes", "origin"]);
+    assert_ok(&out, "rekey of a zero-ref vault");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("manifest-only generation"), "{text}");
     let m = remote.manifest("main", &identity);
@@ -821,28 +789,23 @@ fn zero_ref_pre_recipient_vault_upgrades_to_a_manifest_only_generation() {
     // The next push re-roots it (§4.1) and carries the set.
     let c1 = src.commit_file("note.md", "one\n", "first");
     let out = sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id_file, &[]);
-    assert_ok(&out, "push after the upgrade");
+    assert_ok(&out, "push after the rekey");
     let m = remote.manifest("main", &identity);
     assert_eq!(seqs(&m), vec![(4, true)]);
     assert_eq!(m.refs["refs/heads/main"], c1);
     assert_eq!(m.recipients.len(), 1);
 }
 
-// ===================== the legacy config after 0.3.0 =====================
+// ===================== the legacy config =====================
 
 #[test]
-fn stale_sealed_recipients_warns_when_covered_and_refuses_when_not() {
-    // `sealed.recipients` is no input any more. A list the manifest covers
-    // earns a warning and the write proceeds; a key the manifest lacks is
-    // refused with the way forward (enroll it, or remove it from config).
-    let lab = Lab::new("r-stale");
+fn legacy_recipient_config_is_ignored_with_a_note() {
+    // The drop-upgrade ADR: `sealed.recipients` and
+    // `sealed.allow-recipient-shrink` are no longer read. A value left
+    // behind earns a one-line note, never a refusal, and adds nothing.
+    let lab = Lab::new("r-legacy-config");
     let src = lab.source("src");
     let (second, _) = stranger_file(&lab, "second.txt");
-    let (third, _) = stranger_file(&lab, "third.txt");
-
-    // Even the initializing push: a configured key that would NOT be in
-    // the declared (own-only) set is refused rather than silently dropped.
-    src.commit_file("note.md", "one\n", "first");
     git(
         &src.dir,
         &[
@@ -851,158 +814,32 @@ fn stale_sealed_recipients_warns_when_covered_and_refuses_when_not() {
             &second.to_public().to_string(),
         ],
     );
-    let out = lab.push(&src.dir, &["main"]);
-    assert!(!out.status.success());
-    let err = stderr_of(&out);
-    // ...with advice that fits a vault that does not exist yet: remove the
-    // entry, push, THEN enroll (an enroll first has nothing to enroll into).
-    assert!(
-        err.contains("a new vault is encrypted to this device's own key only"),
-        "{err}"
-    );
-    assert!(err.contains("Remove it from config"), "{err}");
-    assert!(
-        err.contains(&format!(
-            "push, then run `git-remote-sealed enroll {}`",
-            second.to_public()
-        )),
-        "{err}"
-    );
-    git(&src.dir, &["config", "--unset", "sealed.recipients"]);
-    lab.push_ok(&src.dir, &["main"]);
-    lab.enroll_ok(&src.dir, &second.to_public());
-
-    // All configured keys are in the manifest: warn, proceed.
-    git(
-        &src.dir,
-        &[
-            "config",
-            "sealed.recipients",
-            &second.to_public().to_string(),
-        ],
-    );
-    let c2 = src.commit_file("note.md", "two\n", "second");
-    let out = lab.push(&src.dir, &["main"]);
-    assert_ok(&out, "push with a covered legacy list");
-    let err = stderr_of(&out);
-    assert!(
-        err.contains("warning: sealed.recipients is ignored since 0.3.0"),
-        "{err}"
-    );
-    assert!(err.contains("enroll"), "{err}");
-    assert!(err.contains("remove it from config"), "{err}");
-    assert_eq!(lab.manifest().refs["refs/heads/main"], c2);
-    assert_eq!(
-        lab.manifest().recipients.len(),
-        2,
-        "the config added nothing"
-    );
-
-    // A key the manifest lacks: refused, nothing written — for pushes and
-    // for compaction alike.
-    git(
-        &src.dir,
-        &[
-            "config",
-            "--add",
-            "sealed.recipients",
-            &third.to_public().to_string(),
-        ],
-    );
-    let tip = lab.remote.tip("main");
-    src.commit_file("note.md", "three\n", "third");
-    let out = lab.push(&src.dir, &["main"]);
-    assert!(!out.status.success());
-    let err = stderr_of(&out);
-    assert!(
-        err.contains(&format!(
-            "names {}, which is not a recipient of this vault",
-            third.to_public()
-        )),
-        "{err}"
-    );
-    assert!(
-        err.contains(&format!(
-            "run `git-remote-sealed enroll {}`",
-            third.to_public()
-        )),
-        "{err}"
-    );
-    let out = cli(&src.dir, &lab.id_file, &["compact", "origin"]);
-    assert!(!out.status.success());
-    assert!(
-        stderr_of(&out).contains("not a recipient of this vault"),
-        "{}",
-        stderr_of(&out)
-    );
-    assert_eq!(lab.remote.tip("main"), tip);
-
-    // `enroll` is the way: afterwards the list is covered again.
-    lab.enroll_ok(&src.dir, &third.to_public());
-    let out = lab.push(&src.dir, &["main"]);
-    assert_ok(&out, "push once the key is enrolled");
-    let err = stderr_of(&out);
-    assert_eq!(
-        err.matches("warning: sealed.recipients is ignored").count(),
-        1,
-        "once per push, not per attempt: {err}"
-    );
-    assert_eq!(lab.manifest().recipients.len(), 3);
-
-    // A revoke of a key the list still names is not a stale list — the
-    // list is one step behind. The revoke proceeds and says to remove it.
-    let out = cli(
-        &src.dir,
-        &lab.id_file,
-        &["revoke", &third.to_public().to_string(), "origin"],
-    );
-    assert_ok(&out, "revoke of a key the legacy list names");
-    let err = stderr_of(&out);
-    assert!(
-        err.contains(&format!(
-            "sealed.recipients still names {}, the key being revoked; remove it from config",
-            third.to_public()
-        )),
-        "{err}"
-    );
-    assert_eq!(lab.manifest().recipients.len(), 2);
-    // Left in place, it is now a stale entry like any other.
-    src.commit_file("note.md", "four\n", "fourth");
-    let out = lab.push(&src.dir, &["main"]);
-    assert!(!out.status.success());
-    assert!(
-        stderr_of(&out).contains("not a recipient of this vault"),
-        "{}",
-        stderr_of(&out)
-    );
-}
-
-#[test]
-fn allow_recipient_shrink_left_in_config_is_named_as_obsolete() {
-    // 0.2.x's `sealed.allow-recipient-shrink` opt-in is gone (`revoke`
-    // replaced it). A value left behind is not ignored in silence: the
-    // user who set it is the one about to meet the upgrade count check.
-    let lab = Lab::new("r-shrink-config");
-    let src = lab.source("src");
     git(
         &src.dir,
         &["config", "sealed.allow-recipient-shrink", "true"],
     );
-    let out = cli(&src.dir, &lab.id_file, &["info", "origin"]);
-    assert_ok(&out, "info");
+    src.commit_file("note.md", "one\n", "first");
+    let out = lab.push(&src.dir, &["main"]);
+    assert_ok(&out, "push with a legacy list");
     let err = stderr_of(&out);
+    assert!(err.contains("note: sealed.recipients is ignored"), "{err}");
     assert!(
-        err.contains("warning: sealed.allow-recipient-shrink has no effect since 0.3.0"),
+        err.contains("note: sealed.allow-recipient-shrink is ignored"),
         "{err}"
     );
-    assert!(err.contains("`git-remote-sealed revoke"), "{err}");
+    assert_eq!(
+        lab.manifest().recipients.len(),
+        1,
+        "the config added nothing"
+    );
+    git(&src.dir, &["config", "--unset", "sealed.recipients"]);
     git(
         &src.dir,
         &["config", "--unset", "sealed.allow-recipient-shrink"],
     );
     let out = cli(&src.dir, &lab.id_file, &["info", "origin"]);
     assert!(
-        !stderr_of(&out).contains("allow-recipient-shrink"),
+        !stderr_of(&out).contains("is ignored"),
         "{}",
         stderr_of(&out)
     );
