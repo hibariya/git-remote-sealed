@@ -772,12 +772,14 @@ fn rekey_names_a_mistyped_key_file_and_never_guesses_a_remote() {
     for (args, want) in [
         (
             vec!["rekey", "--yes", "devcie.pub"],
-            "\"devcie.pub\": no such file, and not a key",
+            "\"devcie.pub\": not a file, and not a key",
         ),
         (
             vec!["rekey", "--yes", "origin"],
-            "\"origin\": no such file, and not a key",
+            "\"origin\": not a file, and not a key",
         ),
+        // revoke also takes a fingerprint, and a mistyped one says so.
+        (vec!["revoke", "abcd-efgh-ijkl-mno1"], "or a fingerprint"),
     ] {
         let out = cli(&mx.src_a.dir, &mx.id_a, &args);
         assert!(!out.status.success(), "{args:?}");
@@ -887,6 +889,11 @@ fn a_secret_key_given_as_a_key_is_never_printed() {
     // mix-up; no part of the secret may reach the terminal.
     let mx = Migrated::new("pq-secret-arg");
     let secret = sealed::keys::expose(&mx.a_pq.to_secret_string()).to_owned();
+    let classic = sealed::keys::expose(&mx.a_classic.to_secret_string()).to_owned();
+    let whole_file = format!("# created: 2026-12-04\n# public key: x\n{classic}");
+    let spaced = format!(" {classic}");
+    let shell_file = mx.scratch.join("env.txt");
+    std::fs::write(&shell_file, format!("export K={classic}\n")).expect("write");
     for args in [
         vec!["enroll", mx.id_a.to_str().expect("utf8"), "origin"],
         vec![
@@ -895,11 +902,20 @@ fn a_secret_key_given_as_a_key_is_never_printed() {
             "--remote",
             "origin",
         ],
-        // The secret itself, as the only argument: rekey takes it for the
-        // remote, and that refusal must not echo it either.
+        // The secret itself, as a key or as the remote.
         vec!["rekey", secret.as_str()],
         vec!["rekey", "--remote", secret.as_str()],
         vec!["rekey", secret.as_str(), "--remote", "origin"],
+        // The secret not at the start of the token: the whole identity
+        // file as one argument (`"$(cat id.txt)"`), a leading space, a
+        // line of shell in a key file.
+        vec!["rekey", whole_file.as_str()],
+        vec!["rekey", spaced.as_str()],
+        vec!["rekey", "--remote", spaced.as_str()],
+        vec!["revoke", spaced.as_str()],
+        vec!["info", spaced.as_str()],
+        vec!["rekey", shell_file.to_str().expect("utf8")],
+        vec!["enroll", shell_file.to_str().expect("utf8")],
     ] {
         let out = cli(&mx.src_a.dir, &mx.id_a, &args);
         assert!(!out.status.success(), "{args:?}");
@@ -907,6 +923,11 @@ fn a_secret_key_given_as_a_key_is_never_printed() {
         assert!(err.contains("a secret key (not shown)"), "{args:?}: {err}");
         assert!(!err.contains("AGE-SECRET-KEY"), "{args:?}: {err}");
         assert!(!err.contains(&secret[20..40]), "{args:?}: {err}");
+        assert!(!err.contains(&classic[20..40]), "{args:?}: {err}");
+        assert!(
+            !err.contains(&classic[classic.len() - 10..]),
+            "{args:?}: {err}"
+        );
     }
 }
 
