@@ -56,7 +56,7 @@ jobs:
       # the suite passed on the machine that built it.
       - name: Install git and age
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then brew install age; else sudo apt-get install -y git age; fi
+          if [ "$RUNNER_OS" = "macOS" ]; then brew install age; else sudo apt-get install -y git && sudo sh ci/install-age.sh; fi
         shell: bash
 
       - run: cargo test --release --locked --target ${{ matrix.target }}
