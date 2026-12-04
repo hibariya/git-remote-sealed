@@ -945,7 +945,10 @@ fn info_prints_recipients_and_forget_needs_yes() {
     assert_ok(&out, "info");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains(&format!("recipient:  {own} (this device)")),
+        text.contains(&format!(
+            "recipient:  {}  classic (this device): {own}",
+            sealed::keys::fingerprint(&own)
+        )),
         "{text}"
     );
     assert!(

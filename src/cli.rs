@@ -435,7 +435,12 @@ fn info(remote: Option<&str>, out: &mut dyn Write) -> Result<(), CliError> {
                 crate::keys::fingerprint(r)
             ));
         } else {
-            text.push_str(&format!("recipient:  {r} (this device)\n"));
+            // Fingerprint first, to compare with the lists `info` and
+            // `rekey` print; the key after it, to copy into `enroll`.
+            text.push_str(&format!(
+                "recipient:  {}  classic (this device): {r}\n",
+                crate::keys::fingerprint(r)
+            ));
         }
     }
     // §7.4 (M7): what this device remembers about the vault. Appendix A's
