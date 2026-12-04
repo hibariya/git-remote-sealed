@@ -10,8 +10,10 @@ See [the decision record](docs/adr/2026-12-03-age-native-post-quantum.md).
 - `keygen` makes a post-quantum key. A new vault starts post-quantum
   when your identity file has one, and warns when it does not.
 - `rekey` replaces the whole key list. Post-quantum keys move the vault
-  to version 3. It shows the plan first; `--yes` does it. The steps are
-  in the README, "Moving a vault to post-quantum keys".
+  to version 3. It shows the plan first; `--yes` does it. Every argument
+  is a key; with more than one `sealed::` remote, name one with
+  `--remote`. The steps are in the README, "Moving a vault to
+  post-quantum keys".
 - Keys are shown by a short fingerprint (`uci5-27qo-5hlc-w5ix`), and
   commands take keys from a file or stdin. `revoke` takes a fingerprint.
 - Once every vault of a repository is version 3, `info` reminds you to
@@ -24,6 +26,9 @@ Breaking:
   at version 3). 0.3.x and 0.4.0 can still share a version 2 vault.
 - `upgrade` is gone; `rekey` records the keys of a 0.2.x vault instead.
   See [the decision record](docs/adr/2026-12-03-drop-upgrade.md).
+- `info` prints this device's key as `recipient:  <fingerprint>  classic
+  (this device): <key>`. A script that read the key from that line
+  needs the part after the colon.
 - `sealed.recipients` and `sealed.allow-recipient-shrink` are no longer
   read. A value left behind prints a note.
 - A vault never goes back to version 2. A classic-only vault is a new
