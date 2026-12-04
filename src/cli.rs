@@ -117,6 +117,13 @@ pub enum CliError {
         token: String,
         detail: String,
     },
+    /// A key argument that is neither a file nor shaped like a key: most
+    /// likely a mistyped file name. `token` is already safe to show.
+    NotAKey {
+        token: String,
+        /// `revoke` also takes a fingerprint.
+        or_fingerprint: bool,
+    },
     /// `upgrade` is gone.
     UpgradeRemoved,
     /// `keygen` with no file named and none configured.
@@ -144,6 +151,18 @@ impl fmt::Display for CliError {
                  Only do this for a vault you deliberately deleted and re-created at the same\n\
                  URL (a new vault at a new URL needs no forget). To proceed:\n\
                  \x20   git-remote-sealed forget --yes {remote}"
+            ),
+            CliError::NotAKey {
+                token,
+                or_fingerprint,
+            } => write!(
+                f,
+                "{token}: not a file, and not a key (a key starts with age1){}",
+                if *or_fingerprint {
+                    " or a fingerprint (`git-remote-sealed info` lists them)"
+                } else {
+                    ""
+                }
             ),
             CliError::BadRecipient { token, detail } => write!(
                 f,
@@ -340,7 +359,16 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<(), CliError> {
             let key = if is_fingerprint(&key) {
                 key
             } else {
-                one_key(&key)?.to_string()
+                match one_key(&key) {
+                    Ok(k) => k.to_string(),
+                    Err(CliError::NotAKey { token, .. }) => {
+                        return Err(CliError::NotAKey {
+                            token,
+                            or_fingerprint: true,
+                        })
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             change_set(remote.as_deref(), SetChange::Revoke { key, yes }, out)
         }
@@ -680,12 +708,10 @@ fn keys_of(arg: &str) -> Result<Vec<Recipient>, CliError> {
     } else if arg.starts_with("age1") || is_secret_key(arg) {
         return parse_recipient(arg).map(|r| vec![r]);
     } else {
-        // Neither a file nor shaped like a key: most likely a mistyped
-        // file name.
-        return Err(CliError::Usage(format!(
-            "{}: no such file, and not a key (a key starts with age1)",
-            shown_token(arg)
-        )));
+        return Err(CliError::NotAKey {
+            token: shown_token(arg),
+            or_fingerprint: false,
+        });
     };
     let keys: Vec<Recipient> = text
         .lines()
@@ -727,7 +753,6 @@ fn is_fingerprint(s: &str) -> bool {
         })
 }
 
-/// Whether a `rekey` argument is a key source (vs. the remote).
 fn parse_recipient(token: &str) -> Result<Recipient, CliError> {
     if is_secret_key(token) {
         return Err(CliError::BadRecipient {
@@ -741,13 +766,17 @@ fn parse_recipient(token: &str) -> Result<Recipient, CliError> {
     })
 }
 
+/// Anywhere in the token, not only at its start: `"$(cat id.txt)"`
+/// starts with a comment, and a line like `export K=AGE-SECRET-KEY-...`
+/// in a key file starts with something else.
 fn is_secret_key(token: &str) -> bool {
-    token.to_ascii_uppercase().starts_with("AGE-SECRET-KEY")
+    token.to_ascii_uppercase().contains("AGE-SECRET-KEY-")
 }
 
 /// A user's argument as an error message may show it. An identity given
-/// where a key or remote belongs is an easy mix-up: no part of a secret
-/// key goes to the terminal (or a log). Anything long is shortened.
+/// where a key or remote belongs is an easy mix-up: no part of a token
+/// that holds a secret key goes to the terminal (or a log). Anything
+/// long is shortened.
 fn shown_token(token: &str) -> String {
     if is_secret_key(token) {
         "a secret key (not shown)".into()
