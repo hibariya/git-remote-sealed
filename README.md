@@ -76,6 +76,10 @@ copies that the removed key can read.
 A key argument can be a key, a file of keys (one per line, `#` comments),
 or `-` for stdin.
 
+Each command works on the repository's `sealed::` remote. If there are
+several, name one: as the last argument, or with `--remote <name>` for
+`rekey` (its other arguments are all keys).
+
 ## Moving a vault to post-quantum keys
 
 Vaults made before 0.4.0 use classic X25519 keys. A future quantum
