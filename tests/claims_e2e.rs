@@ -136,7 +136,6 @@ fn blob_line(remote: &VaultRemote, name: &str, bytes: &[u8]) -> String {
 // ===================== 1. Appendix A, literally =====================
 
 #[test]
-#[ignore = "needs age 1.3.0 or later on PATH (CI's age is older); run with --ignored"]
 fn appendix_a_recovers_a_version_3_vault_with_stock_tools() {
     // Appendix A: "A version 3 vault needs `age` 1.3.0 or later ... the
     // commands are the same." A post-quantum vault, pushed to twice and

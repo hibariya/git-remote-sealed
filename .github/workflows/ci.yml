@@ -20,11 +20,13 @@ jobs:
       # `git` is how the helper reads and writes repositories at all, and
       # `age` is what tests/claims_e2e.rs runs FORMAT.md's Appendix A with —
       # the recovery claim is only worth something if the STOCK binary
-      # proves it, not our embedded copy of the age crate.
+      # proves it, not our embedded copy of the age crate. Ubuntu's age is
+      # too old for version 3 vaults: a pinned, checksummed release instead.
       - name: Install git and age
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends git age
+          sudo apt-get install -y --no-install-recommends git
+          sudo sh ci/install-age.sh
 
       # Deliberately stable, not a pinned version. A pinned toolchain hides
       # new lints: this crate shipped a clippy failure for weeks because the

@@ -186,14 +186,14 @@ Run the tests the way CI does, without a host toolchain:
 podman compose run --rm check      # fmt, clippy, and the tests
 ```
 
-Two tests need tools the container does not have, so the command above
-skips them: the model-based test of the pin layer needs `quint` (see
-[spec/README.md](spec/README.md)), and the Appendix A recovery of a
-version 3 vault needs `age` 1.3.0 or later.
+Running the tests on the host needs `git` and `age` 1.3.0 or later
+(`ci/install-age.sh` installs the pinned release the container and CI
+use). One test also needs `quint` on the host, so the command above skips
+it: the model-based test of the pin layer (see
+[spec/README.md](spec/README.md)).
 
 ```shell
 cargo test --locked --test mbt_pins -- --ignored
-cargo test --locked --test claims_e2e version_3 -- --ignored
 ```
 
 To verify the Quint specs, run:
