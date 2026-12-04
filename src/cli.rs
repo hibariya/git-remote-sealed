@@ -13,7 +13,7 @@
 //! - `revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]` — §9.1:
 //!   remove a recipient (named by its key or its §5 fingerprint) and
 //!   compact; `--yes` is required to remove this device's own key;
-//! - `rekey [--yes] <key-or-file>... [<remote-or-url>]` — §9.3: replace the
+//! - `rekey [--yes] [--remote <remote-or-url>] <key-or-file>...` — §9.3: replace the
 //!   whole set (this device's key of that type is added). The keys' type
 //!   decides the version: this is how a vault becomes post-quantum.
 //!   Without `--yes` it only prints the plan;
@@ -72,12 +72,13 @@ pub enum Command {
         yes: bool,
         remote: Option<String>,
     },
-    /// §9.3. `args` are keys, recipient files, or `-` (stdin), and
-    /// optionally a remote last: which is which needs the repository, so
-    /// `run` splits them.
+    /// §9.3. `args` are keys, recipient files, or `-` (stdin). The remote
+    /// is named by `--remote`, never guessed from the arguments: a guess
+    /// once read a mistyped file name, or a secret key, as a remote.
     Rekey {
         args: Vec<String>,
         yes: bool,
+        remote: Option<String>,
     },
     Keygen {
         output: Option<String>,
@@ -152,7 +153,7 @@ impl fmt::Display for CliError {
             CliError::UpgradeRemoved => write!(
                 f,
                 "`upgrade` was removed in 0.4.0. To record the keys of a vault written before 0.3.0, name every key it should have:\n\
-                 \x20   git-remote-sealed rekey <key-or-file>... [<remote>]\n\
+                 \x20   git-remote-sealed rekey [--remote <remote>] <key-or-file>...\n\
                  This device's own key is added for you. Run it without --yes first to see the plan"
             ),
             CliError::NoKeyFile => write!(
@@ -194,7 +195,7 @@ pub const USAGE: &str = "usage: git-remote-sealed <remote> <url>            (inv
        git-remote-sealed keygen [-o <file>]\n\
        git-remote-sealed enroll <key-or-file> [<remote-or-url>]\n\
        git-remote-sealed revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]\n\
-       git-remote-sealed rekey [--yes] <key-or-file>... [<remote-or-url>]\n\
+       git-remote-sealed rekey [--yes] [--remote <remote-or-url>] <key-or-file>...\n\
        git-remote-sealed compact [--repair] [<remote-or-url>]\n\
        git-remote-sealed forget --yes [<remote-or-url>]\n\
        git-remote-sealed --version | --help\n\
@@ -244,10 +245,7 @@ pub fn parse_args(args: &[String]) -> Option<Result<Command, CliError>> {
             yes: p.has(YES),
             remote: p.remote(1),
         }),
-        "rekey" => positional(rest, 0, usize::MAX, &[YES]).map(|p| Command::Rekey {
-            yes: p.has(YES),
-            args: p.args,
-        }),
+        "rekey" => parse_rekey(rest),
         "keygen" => match rest {
             [] => Ok(Command::Keygen { output: None }),
             [o, file] if o == "-o" || o == "--output" => Ok(Command::Keygen {
@@ -263,6 +261,24 @@ pub fn parse_args(args: &[String]) -> Option<Result<Command, CliError>> {
         _ => return None,
     };
     Some(cmd)
+}
+
+/// `rekey [--yes] [--remote <remote-or-url>] <key-or-file>...`, flags
+/// anywhere. Every other argument is a key source.
+fn parse_rekey(rest: &[String]) -> Result<Command, CliError> {
+    let usage = || CliError::Usage(USAGE.into());
+    let (mut yes, mut remote, mut args) = (false, None, Vec::new());
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            YES => yes = true,
+            "--remote" if remote.is_none() => remote = Some(it.next().ok_or_else(usage)?.clone()),
+            "-" => args.push(a.clone()),
+            _ if a.starts_with('-') => return Err(usage()),
+            _ => args.push(a.clone()),
+        }
+    }
+    Ok(Command::Rekey { args, yes, remote })
 }
 
 const YES: &str = "--yes";
@@ -328,7 +344,7 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<(), CliError> {
             };
             change_set(remote.as_deref(), SetChange::Revoke { key, yes }, out)
         }
-        Command::Rekey { args, yes } => rekey(&args, yes, out),
+        Command::Rekey { args, yes, remote } => rekey(&args, yes, remote.as_deref(), out),
         Command::Keygen { output } => keygen(output.as_deref(), out),
         Command::Upgrade => Err(CliError::UpgradeRemoved),
         Command::Version => writeln!(
@@ -656,8 +672,15 @@ fn keys_of(arg: &str) -> Result<Vec<Recipient>, CliError> {
         t
     } else if Path::new(arg).is_file() {
         std::fs::read_to_string(arg).map_err(|e| CliError::Io(format!("{arg}: {e}")))?
-    } else {
+    } else if arg.starts_with("age1") || is_secret_key(arg) {
         return parse_recipient(arg).map(|r| vec![r]);
+    } else {
+        // Neither a file nor shaped like a key: most likely a mistyped
+        // file name.
+        return Err(CliError::Usage(format!(
+            "{}: no such file, and not a key (a key starts with age1)",
+            shown_token(arg)
+        )));
     };
     let keys: Vec<Recipient> = text
         .lines()
@@ -700,10 +723,6 @@ fn is_fingerprint(s: &str) -> bool {
 }
 
 /// Whether a `rekey` argument is a key source (vs. the remote).
-fn is_key_source(arg: &str) -> bool {
-    arg == "-" || Path::new(arg).is_file() || Recipient::from_str(arg).is_ok()
-}
-
 fn parse_recipient(token: &str) -> Result<Recipient, CliError> {
     if is_secret_key(token) {
         return Err(CliError::BadRecipient {
@@ -816,15 +835,15 @@ fn plan_text(label: &str, plan: &Plan, own: &BTreeSet<String>) -> String {
 
 /// `rekey` (§9.3): the plan without `--yes`; with it, the plan and then
 /// the write.
-fn rekey(args: &[String], yes: bool, out: &mut dyn Write) -> Result<(), CliError> {
+fn rekey(
+    args: &[String],
+    yes: bool,
+    remote: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
     let settings = Settings::load()?;
-    // The remote, if any, is the last argument and not a key source.
-    let (sources, remote) = match args.split_last() {
-        Some((last, rest)) if !is_key_source(last) => (rest, Some(last.as_str())),
-        _ => (args, None),
-    };
     let mut keys = Vec::new();
-    for a in sources {
+    for a in args {
         keys.extend(keys_of(a)?);
     }
     let (label, url) = resolve_remote(&settings.git_dir, remote)?;
@@ -1172,14 +1191,37 @@ mod tests {
                 "{a:?}"
             );
         }
-        // rekey: any number of key sources, `-` included, and --yes anywhere.
+        // rekey: any number of key sources, `-` included, and the flags
+        // anywhere. Without --remote, every argument is a key source.
         assert_eq!(
-            parse_args(&args(&["rekey", "keys.txt", "-", "--yes", "origin"])).map(Result::ok),
+            parse_args(&args(&[
+                "rekey", "keys.txt", "--remote", "origin", "-", "--yes"
+            ]))
+            .map(Result::ok),
             Some(Some(Command::Rekey {
-                args: vec!["keys.txt".into(), "-".into(), "origin".into()],
+                args: vec!["keys.txt".into(), "-".into()],
                 yes: true,
+                remote: Some("origin".into()),
             }))
         );
+        assert_eq!(
+            parse_args(&args(&["rekey", "keys.txt", "origin"])).map(Result::ok),
+            Some(Some(Command::Rekey {
+                args: vec!["keys.txt".into(), "origin".into()],
+                yes: false,
+                remote: None,
+            }))
+        );
+        for a in [
+            vec!["rekey", "--remote"],
+            vec!["rekey", "--remote", "a", "--remote", "b"],
+            vec!["rekey", "--repair"],
+        ] {
+            assert!(
+                matches!(parse_args(&args(&a)), Some(Err(CliError::Usage(_)))),
+                "{a:?}"
+            );
+        }
         // The key is required, and only one remote fits.
         assert!(matches!(
             parse_args(&args(&["enroll"])),

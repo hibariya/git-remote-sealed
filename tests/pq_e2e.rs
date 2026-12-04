@@ -76,7 +76,13 @@ impl Migrated {
         let rekey = cli(
             &src_a.dir,
             &id_a,
-            &["rekey", "--yes", b_key.to_str().expect("utf8"), "origin"],
+            &[
+                "rekey",
+                "--yes",
+                b_key.to_str().expect("utf8"),
+                "--remote",
+                "origin",
+            ],
         );
         assert_ok(&rekey, "rekey --yes");
         Migrated {
@@ -332,15 +338,19 @@ fn the_version_rules_bound_what_rekey_and_enroll_may_write() {
     assert!(err.contains("age does not mix the two"), "{err}");
     assert!(err.contains("git-remote-sealed rekey"), "{err}");
     // A vault never goes back to a lower version (§9.3).
-    let err = run(&["rekey", "--yes", &classic, "origin"]);
+    let err = run(&["rekey", "--yes", &classic, "--remote", "origin"]);
     assert!(err.contains("never goes back to a lower version"), "{err}");
     // One kind per set (§5).
-    let err = run(&["rekey", "--yes", &classic, &other_pq, "origin"]);
+    let err = run(&["rekey", "--yes", &classic, &other_pq, "--remote", "origin"]);
     assert!(err.contains("more than one kind"), "{err}");
     assert_eq!(mx.remote.tip("main"), tip, "nothing written");
     // An equal set and version writes nothing.
     let b = mx.b_pq.to_public().to_string();
-    let out = cli(&mx.src_a.dir, &mx.id_a, &["rekey", "--yes", &b, "origin"]);
+    let out = cli(
+        &mx.src_a.dir,
+        &mx.id_a,
+        &["rekey", "--yes", &b, "--remote", "origin"],
+    );
     assert_ok(&out, "equal rekey");
     assert!(
         stdout_of(&out).contains("nothing to do"),
@@ -373,7 +383,7 @@ fn the_version_rules_bound_what_rekey_and_enroll_may_write() {
         &sealed_git(&src.dir, &["push", "-q", "origin", "main"], &id, &[]),
         "classic init",
     );
-    let out = cli(&src.dir, &id, &["rekey", &other_pq, "origin"]);
+    let out = cli(&src.dir, &id, &["rekey", &other_pq, "--remote", "origin"]);
     assert!(!out.status.success());
     assert!(
         stderr_of(&out).contains("Run `git-remote-sealed keygen` first"),
@@ -733,7 +743,13 @@ fn rekey_refuses_a_key_file_with_no_key() {
         let out = cli(
             &mx.src_a.dir,
             &mx.id_a,
-            &["rekey", "--yes", path.to_str().expect("utf8"), "origin"],
+            &[
+                "rekey",
+                "--yes",
+                path.to_str().expect("utf8"),
+                "--remote",
+                "origin",
+            ],
         );
         assert!(!out.status.success(), "{name}");
         assert!(
@@ -744,6 +760,32 @@ fn rekey_refuses_a_key_file_with_no_key() {
     }
     assert_eq!(mx.remote.tip("main"), tip, "nothing written");
     assert_eq!(mx.manifest().recipients.len(), 2);
+}
+
+#[test]
+fn rekey_names_a_mistyped_key_file_and_never_guesses_a_remote() {
+    // Every argument but --remote's is a key source. A file name with a
+    // typo is said to be missing; it is never tried as a remote, and a
+    // remote named without --remote is not a key either.
+    let mx = Migrated::new("pq-typo");
+    let tip = mx.remote.tip("main");
+    for (args, want) in [
+        (
+            vec!["rekey", "--yes", "devcie.pub"],
+            "\"devcie.pub\": no such file, and not a key",
+        ),
+        (
+            vec!["rekey", "--yes", "origin"],
+            "\"origin\": no such file, and not a key",
+        ),
+    ] {
+        let out = cli(&mx.src_a.dir, &mx.id_a, &args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr_of(&out);
+        assert!(err.contains(want), "{args:?}: {err}");
+        assert!(!err.contains("neither a remote"), "{args:?}: {err}");
+    }
+    assert_eq!(mx.remote.tip("main"), tip, "nothing written");
 }
 
 #[test]
@@ -847,11 +889,17 @@ fn a_secret_key_given_as_a_key_is_never_printed() {
     let secret = sealed::keys::expose(&mx.a_pq.to_secret_string()).to_owned();
     for args in [
         vec!["enroll", mx.id_a.to_str().expect("utf8"), "origin"],
-        vec!["rekey", mx.id_a.to_str().expect("utf8"), "origin"],
+        vec![
+            "rekey",
+            mx.id_a.to_str().expect("utf8"),
+            "--remote",
+            "origin",
+        ],
         // The secret itself, as the only argument: rekey takes it for the
         // remote, and that refusal must not echo it either.
         vec!["rekey", secret.as_str()],
-        vec!["rekey", secret.as_str(), "origin"],
+        vec!["rekey", "--remote", secret.as_str()],
+        vec!["rekey", secret.as_str(), "--remote", "origin"],
     ] {
         let out = cli(&mx.src_a.dir, &mx.id_a, &args);
         assert!(!out.status.success(), "{args:?}");
