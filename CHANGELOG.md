@@ -10,7 +10,7 @@ See [the decision record](docs/adr/2026-12-03-age-native-post-quantum.md).
 - `keygen` makes a post-quantum key. A new vault starts post-quantum
   when your identity file has one, and warns when it does not.
 - `rekey` replaces the whole key list. Post-quantum keys move the vault
-  to version 3. It shows the plan first; `--yes` does it. Every argument
+  to version 3. It shows the plan first; `--apply` does it. Every argument
   is a key; with more than one `sealed::` remote, name one with
   `--remote`. The steps are in the README, "Moving a vault to
   post-quantum keys".

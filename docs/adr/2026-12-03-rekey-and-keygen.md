@@ -1,6 +1,6 @@
 # `rekey` replaces the whole key list; `keygen` makes post-quantum keys
 
-- Status: Accepted
+- Status: Accepted (amended by 2026-12-05-apply-flag)
 - Date: 2026-12-03
 - Sources: issue #1; FORMAT.md §9.3 and note 9c; a design review on 2026-12-03 (summary in the pull request for issue #1); the user's decisions on 2026-12-03
 

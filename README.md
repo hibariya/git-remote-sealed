@@ -69,7 +69,7 @@ copies that the removed key can read.
 - `git-remote-sealed keygen [-o <file>]` — add a post-quantum key to your identity file and print its public half. Run it again to print the same key.
 - `git-remote-sealed enroll <key-or-file>` — add a key.
 - `git-remote-sealed revoke <key-or-fingerprint>` — remove a key (`--yes` to remove this device's own key).
-- `git-remote-sealed rekey <key-or-file>...` — replace the whole key list (see below). It only shows the plan; `--yes` does it.
+- `git-remote-sealed rekey <key-or-file>...` — replace the whole key list (see below). It only shows the plan; `--apply` does it.
 - `git-remote-sealed compact` — rewrite the vault as one snapshot. Deleted history really leaves the host here. `--repair` also fixes a vault whose recorded keys do not match what it is encrypted to.
 - `git-remote-sealed forget --yes` — forget what this repository knows about a vault you re-created on purpose. Read its warning first.
 
@@ -92,7 +92,7 @@ today could read it then. To move a vault:
    `git-remote-sealed keygen -o recovery-key.txt > recovery.pub`.
 3. Collect the `.pub` files on one device, and check the plan:
    `git-remote-sealed rekey *.pub`
-4. If it lists every device and the recovery key: `git-remote-sealed rekey --yes *.pub`
+4. If it lists every device and the recovery key: `git-remote-sealed rekey --apply *.pub`
 
 This device's own key is added for you. A device or key not in the list
 can no longer read the vault, so check the plan. The vault is now
@@ -117,7 +117,7 @@ any device that can read it:
 
 ```shell
 git-remote-sealed rekey other-device.pub recovery.pub   # shows the plan
-git-remote-sealed rekey --yes other-device.pub recovery.pub
+git-remote-sealed rekey --apply other-device.pub recovery.pub
 ```
 
 The plan says how many keys the vault is encrypted to now. Post-quantum
