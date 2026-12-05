@@ -8,6 +8,7 @@ Add an ADR in the same change as the code it describes.
 
 - File: `YYYY-MM-DD-short-slug.md`, dated the day the decision was made (a backfilled one gets its historical date). Add one line to the list below, newest first.
 - Never rewrite an old ADR. To change a decision, write a new one and set the old one's Status to `Superseded by YYYY-MM-DD-slug` (or `Accepted (amended by YYYY-MM-DD-slug)` for a partial change).
+- Exception: one ADR per topic or epic until it is merged to `main` or released. Until then, amend it in place (git keeps the history) instead of adding another, and fold related unmerged ADRs together.
 - Every "why" needs a source: a doc, a commit, an issue, or a measurement. No source → "Rationale not recorded."
 - Status: `Proposed` | `Accepted` | `Rejected` | `Deprecated` | `Superseded by YYYY-MM-DD-slug`.
 - Short, easy English, about 15–40 lines:
