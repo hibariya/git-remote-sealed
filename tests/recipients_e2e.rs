@@ -565,7 +565,7 @@ fn a_zero_two_one_vault_reads_but_refuses_writes_until_rekeyed() {
         );
         assert!(err.contains("git-remote-sealed rekey"), "{args:?}: {err}");
     }
-    // `upgrade` is gone, and says what replaced it (the drop-upgrade ADR).
+    // `upgrade` is gone, and says what replaced it (the rekey-and-keygen ADR).
     let out = cli(&dest, &fx.id_a, &["upgrade", "origin"]);
     assert!(!out.status.success());
     let err = stderr_of(&out);
@@ -629,7 +629,7 @@ fn hand_built_pre_recipient_generation_is_refused_for_writes_only() {
 
 #[test]
 fn rekey_records_the_keys_of_a_pre_recipient_vault_then_pushes_resume() {
-    // The drop-upgrade ADR: `rekey` records the key list of an old vault in
+    // The rekey-and-keygen ADR: `rekey` records the key list of an old vault in
     // `upgrade`'s place. §9.3: the set is named in full (this device's key
     // added), shown by fingerprint before anything is written; with classic
     // keys the vault stays version 2; idempotent afterwards.
@@ -845,7 +845,7 @@ fn zero_ref_pre_recipient_vault_rekeys_to_a_manifest_only_generation() {
 
 #[test]
 fn legacy_recipient_config_is_ignored_with_a_note() {
-    // The drop-upgrade ADR: `sealed.recipients` and
+    // The rekey-and-keygen ADR: `sealed.recipients` and
     // `sealed.allow-recipient-shrink` are no longer read. A value left
     // behind earns a one-line note, never a refusal, and adds nothing.
     let lab = Lab::new("r-legacy-config");

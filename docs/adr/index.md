@@ -35,9 +35,6 @@ We ...
 
 ## Decisions
 
-- [2026-12-05](2026-12-05-apply-flag.md) `rekey --apply` runs the plan; `--yes` stays for accepting a risk — Accepted
 - [2026-12-03](2026-12-03-age-native-post-quantum.md) Post-quantum keys come from the age crate's own type — Accepted
-- [2026-12-03](2026-12-03-rekey-and-keygen.md) `rekey` replaces the whole key list; `keygen` makes post-quantum keys — Accepted (amended by 2026-12-05-apply-flag)
-- [2026-12-03](2026-12-03-drop-upgrade.md) `upgrade` and `sealed.recipients` are removed; `rekey` covers old vaults — Accepted
-- [2026-12-03](2026-12-03-no-shared-secret-mode.md) No shared-secret vault mode — Rejected
+- [2026-12-03](2026-12-03-rekey-and-keygen.md) `rekey` replaces the whole key list, `keygen` makes post-quantum keys, and `upgrade` is removed — Accepted
 - [2026-10-24](2026-10-24-mirror-gc-on-replaced-generation.md) The mirror is gc'd when a compaction replaces the vault's generation — Accepted
