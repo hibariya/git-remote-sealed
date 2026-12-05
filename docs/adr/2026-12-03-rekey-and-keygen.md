@@ -21,7 +21,7 @@ Moving a vault to post-quantum keys replaces every key at once (FORMAT.md §9.3)
 
 ## Alternatives
 - One "set the key list" command instead of `enroll`/`revoke`/`rekey`: rejected. Every add would need every key in full, and the command that can lock out every device would look like the everyday one.
-- `keys add/remove/replace/new` subcommands: rejected. Same ideas, new names, churn in docs and notedog.
+- `keys add/remove/replace/new` subcommands: rejected. Same ideas, new names, churn in docs and in the phone app.
 - `rekey` making a key when the device has none: rejected. A command that quietly writes a secret key file is a surprise.
 - Collecting new keys through the vault: rejected, see FORMAT.md §10 and note 9c.
 - Keep `upgrade`, or fold it into `rekey` with its stale-config check: rejected. It is one more command and config path for a ten-day window, and `rekey` takes no list from config.
@@ -32,4 +32,4 @@ Moving a vault to post-quantum keys replaces every key at once (FORMAT.md §9.3)
 - The migration is: update every device, `keygen` on each, collect the lines in one file, `rekey` and then `rekey --apply` on one device.
 - A 0.2.x vault that must stay classic is rekeyed with classic keys made with `age-keygen` (our `keygen` makes only post-quantum keys).
 - Two flags to learn, each with one meaning; the did-you-mean message covers a mix-up.
-- notedog keeps its own `upgrade` until its next change. Its per-journal legacy list can go the same way.
+- The phone app keeps its own `upgrade` until its next change. Its per-journal legacy list can go the same way.

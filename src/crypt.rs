@@ -31,8 +31,8 @@ impl std::error::Error for CryptError {}
 /// time that grows with the square of its size, and the header comes from
 /// the host, so a host could make every fetch spin. 64 KiB holds about 40
 /// post-quantum recipients (about 1.6 KiB of stanza each); FORMAT.md sets
-/// no limit. notedog's phone uses the same two numbers, so neither writes
-/// a file the other refuses.
+/// no limit. The phone app that shares these vaults uses the same two
+/// numbers, so neither writes a file the other refuses.
 pub const MAX_HEADER_BYTES: u64 = 64 * 1024;
 pub const MAX_STANZAS: usize = 64;
 /// An age stanza body line is at most 64 columns; a shorter one ends the body.
