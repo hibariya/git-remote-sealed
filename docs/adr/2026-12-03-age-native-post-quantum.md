@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-03
-- Sources: issue #1; age crate 0.13.0 CHANGELOG (released 2026-12-01: `age::pq`, `legacy` features, deprecations); the age 0.13.0 source (`src/native/pq.rs`, `src/protocol.rs`); a design review on 2026-12-03 (summary in the pull request for issue #1); the user's decision on 2026-12-03
+- Sources: issue #1; age crate 0.13.0 CHANGELOG (released 2026-12-01: `age::pq`, `legacy` features, deprecations); the age 0.13.0 source (`src/native/pq.rs`, `src/protocol.rs`, `src/format.rs`); a design review on 2026-12-03 (summary in the pull request for issue #1); an outside opinion the user shared on 2026-12-03 (explore a high-entropy symmetric-key mode); the user's decisions on 2026-12-03
 
 ## Context
 Vaults wrap every file key with X25519 only. Encrypted git history is a typical "store now, decrypt later" target, so we want post-quantum keys. FORMAT.md design goal 2 says: no custom cryptography.
@@ -19,7 +19,9 @@ We use `age::pq::{Identity, Recipient}` from the age crate, version 0.13, still 
 - Wait for a later 0.13.x: rejected. Nothing on the branch ships before the review and the release; we can bump the pin before then.
 - A post-quantum plugin, or our own ML-KEM construction: rejected. Both add code age already has, and a plugin is not "stock tools".
 - age's other post-quantum type, `age1tagpq1…` (encrypt-only, for hardware keys): not now. This tool cannot decrypt with it, and §5 fails closed on unlisted types, so adding it later is a format change.
+- A shared-secret vault mode (every file encrypted to one long random secret, so no ML-KEM or X25519 assumption at all): rejected. In age the only symmetric recipient is the passphrase type (`scrypt`), and age refuses to combine it with any other recipient (`MixedRecipientAndPassphrase`). Every device would hold the same secret: keys would move between devices, and per-device `revoke` would be gone. Our own symmetric recipient type breaks design goal 2. The hybrid type covers most of the concern: breaking it needs breaking both ML-KEM-768 and X25519.
 
 ## Consequences
 - New dependency majors come with 0.13 (`curve25519-dalek` 5, `rand` 0.10, `ml-kem`, `hpke`). The binary grows; size not measured yet.
 - notedog's engine uses Jagged, which has no post-quantum type. It must read version 3 before any vault converts. That decision lives in the notedog repository.
+- Revisit the shared-secret mode if age gets a symmetric recipient type that combines with others.

@@ -12,7 +12,7 @@
 //!   small chunks cost nothing, so the safe value is the default).
 //!
 //! `sealed.recipients` and `sealed.allow-recipient-shrink` (0.1.x/0.2.x)
-//! are not read any more (the drop-upgrade ADR); a value left behind earns
+//! are not read any more (the rekey-and-keygen ADR); a value left behind earns
 //! a one-line note.
 
 use std::fmt;
@@ -106,7 +106,7 @@ impl Settings {
                 detail,
             })?;
 
-        // The drop-upgrade ADR: these fed `upgrade`, which is gone. A value
+        // The rekey-and-keygen ADR: these fed `upgrade`, which is gone. A value
         // left behind would otherwise be ignored without a word.
         for key in ["sealed.recipients", "sealed.allow-recipient-shrink"] {
             if srcrepo::config_get(&git_dir, key)?.is_some() {

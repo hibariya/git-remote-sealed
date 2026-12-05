@@ -25,7 +25,7 @@ Breaking:
   run `rekey`, and before you make a new vault after `keygen` (it starts
   at version 3). 0.3.x and 0.4.0 can still share a version 2 vault.
 - `upgrade` is gone; `rekey` records the keys of a 0.2.x vault instead.
-  See [the decision record](docs/adr/2026-12-03-drop-upgrade.md).
+  See [the decision record](docs/adr/2026-12-03-rekey-and-keygen.md).
 - `info` prints this device's key as `recipient:  <fingerprint>  classic
   (this device): <key>`. A script that read the key from that line
   needs the part after the colon.

@@ -17,7 +17,7 @@
 //!   whole set (this device's key of that type is added). The keys' type
 //!   decides the version: this is how a vault becomes post-quantum.
 //!   Without `--apply` it only prints the plan;
-//! - `upgrade` — removed; says to use `rekey` (the drop-upgrade ADR);
+//! - `upgrade` — removed; says to use `rekey` (the rekey-and-keygen ADR);
 //! - `forget --yes [<remote-or-url>]` — §7.5: discard this repository's
 //!   mirror and vault binding for that remote, and the vault's pin and
 //!   sequence memory unless another remote URL of this repository is still
