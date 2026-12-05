@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased) — post-quantum vaults
+## 0.4.0 — post-quantum vaults
 
 Vaults can now use post-quantum keys (age's ML-KEM-768 + X25519). A
 vault with them is format version 3. Someone who keeps a copy of your
