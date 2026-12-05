@@ -14,6 +14,7 @@ We use `age::pq::{Identity, Recipient}` from the age crate, version 0.13, still 
 - We turn on the `legacy` feature explicitly. It gates X25519, which version 2 vaults still need, and age says it will be off by default in a later release.
 - age 0.13 marks the X25519 recipient and key generation as deprecated. We allow that warning where X25519 is used, so the clippy gate (`-D warnings`) stays on for everything else.
 - MSRV becomes 1.87. The build image uses 1.94.
+- An age header is read by our own line check first, capped at 64 KiB and 64 stanzas, and only then parsed by age's buffered parser. age 0.13's `Decryptor::new` re-parses the header from its start for every chunk it reads, so a host-made header of 1 MiB took minutes to hours, and shapes just under the cap 0.7 to 2.8 s (measured in notedog on 2026-12-04, release build). A writer refuses a file its own reader would refuse. notedog's phone uses the same two numbers (the user's decision on 2026-12-04 there), so neither writes what the other refuses.
 
 ## Alternatives
 - Wait for a later 0.13.x: rejected. Nothing on the branch ships before the review and the release; we can bump the pin before then.
@@ -25,3 +26,4 @@ We use `age::pq::{Identity, Recipient}` from the age crate, version 0.13, still 
 - New dependency majors come with 0.13 (`curve25519-dalek` 5, `rand` 0.10, `ml-kem`, `hpke`). The binary grows; size not measured yet.
 - notedog's engine uses Jagged, which has no post-quantum type. It must read version 3 before any vault converts. That decision lives in the notedog repository.
 - Revisit the shared-secret mode if age gets a symmetric recipient type that combines with others.
+- About 40 post-quantum (or 60 classic) keys per vault. FORMAT.md sets no limit; this is ours. Raise both implementations together if anyone needs more.
