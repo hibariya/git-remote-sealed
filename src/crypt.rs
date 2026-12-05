@@ -518,8 +518,13 @@ mod pq_tests {
             let started = std::time::Instant::now();
             decrypt_err(&ct);
             let took = started.elapsed();
-            // Loose enough for a debug build; the unbuffered parser fails it.
-            assert!(took < std::time::Duration::from_secs(2), "{name}: {took:?}");
+            // Debug build, measured on 2026-12-05: the buffered parser took
+            // up to 1 s here and 2.4 s on a CI runner; the unbuffered one
+            // took 68 to 112 s per shape. 20 s keeps a wide gap both ways.
+            assert!(
+                took < std::time::Duration::from_secs(20),
+                "{name}: {took:?}"
+            );
         }
     }
 
