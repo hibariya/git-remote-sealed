@@ -13,10 +13,10 @@
 //! - `revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]` — §9.1:
 //!   remove a recipient (named by its key or its §5 fingerprint) and
 //!   compact; `--yes` is required to remove this device's own key;
-//! - `rekey [--yes] [--remote <remote-or-url>] <key-or-file>...` — §9.3: replace the
+//! - `rekey [--apply] [--remote <remote-or-url>] <key-or-file>...` — §9.3: replace the
 //!   whole set (this device's key of that type is added). The keys' type
 //!   decides the version: this is how a vault becomes post-quantum.
-//!   Without `--yes` it only prints the plan;
+//!   Without `--apply` it only prints the plan;
 //! - `upgrade` — removed; says to use `rekey` (the drop-upgrade ADR);
 //! - `forget --yes [<remote-or-url>]` — §7.5: discard this repository's
 //!   mirror and vault binding for that remote, and the vault's pin and
@@ -77,7 +77,7 @@ pub enum Command {
     /// once read a mistyped file name, or a secret key, as a remote.
     Rekey {
         args: Vec<String>,
-        yes: bool,
+        apply: bool,
         remote: Option<String>,
     },
     Keygen {
@@ -173,7 +173,7 @@ impl fmt::Display for CliError {
                 f,
                 "`upgrade` was removed in 0.4.0. To record the keys of a vault written before 0.3.0, name every key it should have:\n\
                  \x20   git-remote-sealed rekey [--remote <remote>] <key-or-file>...\n\
-                 This device's own key is added for you. Run it without --yes first to see the plan"
+                 This device's own key is added for you. Run it without --apply first to see the plan"
             ),
             CliError::NoKeyFile => write!(
                 f,
@@ -214,7 +214,7 @@ pub const USAGE: &str = "usage: git-remote-sealed <remote> <url>            (inv
        git-remote-sealed keygen [-o <file>]\n\
        git-remote-sealed enroll <key-or-file> [<remote-or-url>]\n\
        git-remote-sealed revoke [--yes] <key-file-or-fingerprint> [<remote-or-url>]\n\
-       git-remote-sealed rekey [--yes] [--remote <remote-or-url>] <key-or-file>...\n\
+       git-remote-sealed rekey [--apply] [--remote <remote-or-url>] <key-or-file>...\n\
        git-remote-sealed compact [--repair] [<remote-or-url>]\n\
        git-remote-sealed forget --yes [<remote-or-url>]\n\
        git-remote-sealed --version | --help\n\
@@ -227,7 +227,7 @@ pub const USAGE: &str = "usage: git-remote-sealed <remote> <url>            (inv
   revoke    remove a recipient and compact (--yes to remove this device's own)\n\
   rekey     replace the whole recipient list (this device's key is added);\n\
             post-quantum keys make the vault post-quantum. Prints the plan;\n\
-            --yes writes it. Every device not listed loses access\n\
+            --apply writes it. Every device not listed loses access\n\
   compact   rewrite the vault as one snapshot; deleted history leaves the host\n\
             (--repair: also when the vault is encrypted to a different set\n\
             than its manifest declares, which every other command refuses)\n\
@@ -247,10 +247,12 @@ pub fn parse_args(args: &[String]) -> Option<Result<Command, CliError>> {
         "info" => positional(rest, 0, 1, &[]).map(|p| Command::Info {
             remote: p.remote(0),
         }),
-        "forget" => positional(rest, 0, 1, &[YES]).map(|p| Command::Forget {
-            yes: p.has(YES),
-            remote: p.remote(0),
-        }),
+        "forget" => not_taken(name, rest, APPLY, YES)
+            .and_then(|()| positional(rest, 0, 1, &[YES]))
+            .map(|p| Command::Forget {
+                yes: p.has(YES),
+                remote: p.remote(0),
+            }),
         "compact" => positional(rest, 0, 1, &[REPAIR]).map(|p| Command::Compact {
             repair: p.has(REPAIR),
             remote: p.remote(0),
@@ -259,11 +261,13 @@ pub fn parse_args(args: &[String]) -> Option<Result<Command, CliError>> {
             key: p.args[0].clone(),
             remote: p.remote(1),
         }),
-        "revoke" => positional(rest, 1, 2, &[YES]).map(|p| Command::Revoke {
-            key: p.args[0].clone(),
-            yes: p.has(YES),
-            remote: p.remote(1),
-        }),
+        "revoke" => not_taken(name, rest, APPLY, YES)
+            .and_then(|()| positional(rest, 1, 2, &[YES]))
+            .map(|p| Command::Revoke {
+                key: p.args[0].clone(),
+                yes: p.has(YES),
+                remote: p.remote(1),
+            }),
         "rekey" => parse_rekey(rest),
         "keygen" => match rest {
             [] => Ok(Command::Keygen { output: None }),
@@ -282,24 +286,49 @@ pub fn parse_args(args: &[String]) -> Option<Result<Command, CliError>> {
     Some(cmd)
 }
 
-/// `rekey [--yes] [--remote <remote-or-url>] <key-or-file>...`, flags
+/// `rekey [--apply] [--remote <remote-or-url>] <key-or-file>...`, flags
 /// anywhere. Every other argument is a key source.
 fn parse_rekey(rest: &[String]) -> Result<Command, CliError> {
+    not_taken("rekey", rest, YES, APPLY)?;
     let usage = || CliError::Usage(USAGE.into());
-    let (mut yes, mut remote, mut args) = (false, None, Vec::new());
+    let (mut apply, mut remote, mut args) = (false, None, Vec::new());
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            YES => yes = true,
+            APPLY => apply = true,
             "--remote" if remote.is_none() => remote = Some(it.next().ok_or_else(usage)?.clone()),
             "-" => args.push(a.clone()),
             _ if a.starts_with('-') => return Err(usage()),
             _ => args.push(a.clone()),
         }
     }
-    Ok(Command::Rekey { args, yes, remote })
+    Ok(Command::Rekey {
+        args,
+        apply,
+        remote,
+    })
 }
 
+/// The two flags are easy to swap, so the wrong one gets a one-line
+/// pointer to the right one instead of the whole usage text; nothing runs.
+fn not_taken(verb: &str, rest: &[String], given: &str, meant: &str) -> Result<(), CliError> {
+    if !rest.iter().any(|a| a == given) {
+        return Ok(());
+    }
+    let why = if meant == APPLY {
+        "--apply runs the plan; without it, rekey only shows the plan."
+    } else {
+        "--yes accepts the risk the warning names."
+    };
+    Err(CliError::Usage(format!(
+        "{verb} does not take {given}. Did you mean {meant}? {why}"
+    )))
+}
+
+/// `rekey`: run the plan it showed (the user's decision on 2026-12-05).
+const APPLY: &str = "--apply";
+/// `revoke` of this device's own key, `forget`: accept the risk the
+/// warning names. Not the same meaning as `--apply`, so not an alias.
 const YES: &str = "--yes";
 const REPAIR: &str = "--repair";
 
@@ -372,7 +401,11 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<(), CliError> {
             };
             change_set(remote.as_deref(), SetChange::Revoke { key, yes }, out)
         }
-        Command::Rekey { args, yes, remote } => rekey(&args, yes, remote.as_deref(), out),
+        Command::Rekey {
+            args,
+            apply,
+            remote,
+        } => rekey(&args, apply, remote.as_deref(), out),
         Command::Keygen { output } => keygen(output.as_deref(), out),
         Command::Upgrade => Err(CliError::UpgradeRemoved),
         Command::Version => writeln!(
@@ -867,11 +900,11 @@ fn plan_text(label: &str, plan: &Plan, own: &BTreeSet<String>) -> String {
     t
 }
 
-/// `rekey` (§9.3): the plan without `--yes`; with it, the plan and then
+/// `rekey` (§9.3): the plan without `--apply`; with it, the plan and then
 /// the write.
 fn rekey(
     args: &[String],
-    yes: bool,
+    apply: bool,
     remote: Option<&str>,
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -907,8 +940,8 @@ fn rekey(
         Compaction::Done(_) => unreachable!("a plan writes nothing"),
     };
     emit(out, &plan_text(&label, &plan, &own))?;
-    if !yes {
-        return emit(out, "Nothing written. Run again with --yes to do it.\n");
+    if !apply {
+        return emit(out, "Nothing written. Run again with --apply to do it.\n");
     }
     drop(vault);
     let confirmed = Some(plan);
@@ -917,7 +950,7 @@ fn rekey(
     Ok(())
 }
 
-/// `compact`, `enroll`, `revoke`, `rekey --yes`: a compaction (§9), with
+/// `compact`, `enroll`, `revoke`, `rekey --apply`: a compaction (§9), with
 /// the set changed per `change` (§9.1, §9.3), reported with the recorded
 /// keys by fingerprint — what the other devices compare in `info`.
 fn change_set(
@@ -1229,12 +1262,12 @@ mod tests {
         // anywhere. Without --remote, every argument is a key source.
         assert_eq!(
             parse_args(&args(&[
-                "rekey", "keys.txt", "--remote", "origin", "-", "--yes"
+                "rekey", "keys.txt", "--remote", "origin", "-", "--apply"
             ]))
             .map(Result::ok),
             Some(Some(Command::Rekey {
                 args: vec!["keys.txt".into(), "-".into()],
-                yes: true,
+                apply: true,
                 remote: Some("origin".into()),
             }))
         );
@@ -1242,14 +1275,31 @@ mod tests {
             parse_args(&args(&["rekey", "keys.txt", "origin"])).map(Result::ok),
             Some(Some(Command::Rekey {
                 args: vec!["keys.txt".into(), "origin".into()],
-                yes: false,
+                apply: false,
                 remote: None,
             }))
         );
+        // --apply runs a plan, --yes accepts a risk: the swapped flag gets
+        // a pointer to the right one, not the whole usage, and nothing runs.
+        for (a, meant) in [
+            (vec!["rekey", "--yes", "keys.txt"], "--apply"),
+            (vec!["forget", "--apply", "origin"], "--yes"),
+            (vec!["revoke", "age1x", "--apply"], "--yes"),
+        ] {
+            match parse_args(&args(&a)) {
+                Some(Err(CliError::Usage(u))) => {
+                    assert!(u.contains(&format!("Did you mean {meant}?")), "{u}");
+                    assert!(!u.contains("usage:"), "{u}");
+                }
+                other => panic!("{a:?}: {other:?}"),
+            }
+        }
         for a in [
             vec!["rekey", "--remote"],
             vec!["rekey", "--remote", "a", "--remote", "b"],
             vec!["rekey", "--repair"],
+            vec!["info", "--apply"],
+            vec!["compact", "--apply"],
         ] {
             assert!(
                 matches!(parse_args(&args(&a)), Some(Err(CliError::Usage(_)))),

@@ -78,13 +78,13 @@ impl Migrated {
             &id_a,
             &[
                 "rekey",
-                "--yes",
+                "--apply",
                 b_key.to_str().expect("utf8"),
                 "--remote",
                 "origin",
             ],
         );
-        assert_ok(&rekey, "rekey --yes");
+        assert_ok(&rekey, "rekey --apply");
         Migrated {
             clone_b: scratch.join("b"),
             scratch,
@@ -338,10 +338,12 @@ fn the_version_rules_bound_what_rekey_and_enroll_may_write() {
     assert!(err.contains("age does not mix the two"), "{err}");
     assert!(err.contains("git-remote-sealed rekey"), "{err}");
     // A vault never goes back to a lower version (§9.3).
-    let err = run(&["rekey", "--yes", &classic, "--remote", "origin"]);
+    let err = run(&["rekey", "--apply", &classic, "--remote", "origin"]);
     assert!(err.contains("never goes back to a lower version"), "{err}");
     // One kind per set (§5).
-    let err = run(&["rekey", "--yes", &classic, &other_pq, "--remote", "origin"]);
+    let err = run(&[
+        "rekey", "--apply", &classic, &other_pq, "--remote", "origin",
+    ]);
     assert!(err.contains("more than one kind"), "{err}");
     assert_eq!(mx.remote.tip("main"), tip, "nothing written");
     // An equal set and version writes nothing.
@@ -349,7 +351,7 @@ fn the_version_rules_bound_what_rekey_and_enroll_may_write() {
     let out = cli(
         &mx.src_a.dir,
         &mx.id_a,
-        &["rekey", "--yes", &b, "--remote", "origin"],
+        &["rekey", "--apply", &b, "--remote", "origin"],
     );
     assert_ok(&out, "equal rekey");
     assert!(
@@ -745,7 +747,7 @@ fn rekey_refuses_a_key_file_with_no_key() {
             &mx.id_a,
             &[
                 "rekey",
-                "--yes",
+                "--apply",
                 path.to_str().expect("utf8"),
                 "--remote",
                 "origin",
@@ -771,11 +773,11 @@ fn rekey_names_a_mistyped_key_file_and_never_guesses_a_remote() {
     let tip = mx.remote.tip("main");
     for (args, want) in [
         (
-            vec!["rekey", "--yes", "devcie.pub"],
+            vec!["rekey", "--apply", "devcie.pub"],
             "\"devcie.pub\": not a file, and not a key",
         ),
         (
-            vec!["rekey", "--yes", "origin"],
+            vec!["rekey", "--apply", "origin"],
             "\"origin\": not a file, and not a key",
         ),
         // revoke also takes a fingerprint, and a mistyped one says so.
