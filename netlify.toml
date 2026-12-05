@@ -2,7 +2,11 @@
   base = "site"
   publish = "."
   # Netlify runs this from the base directory, so "." means site/.
-  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ."
+  # Skip a build only for a deploy preview whose site/ did not change.
+  # CACHED_COMMIT_REF is the last commit built in ANY context, so a
+  # preview of the same commit made production think nothing changed;
+  # production always builds (a few seconds of copying files).
+  ignore = "[ \"$CONTEXT\" != production ] && git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ."
 
 [[headers]]
   for = "/*.mp4"
