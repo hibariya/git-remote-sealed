@@ -87,8 +87,9 @@ Adding or removing a key is itself a compaction. The new snapshot and
 its manifest are encrypted to the new set, so a device added this way
 reads the whole history from its first fetch, and every other device
 learns the new set from the manifest. A vault written before keys were
-recorded in the manifest accepts no new pushes until it is upgraded
-once, by an explicit command, from a device that can read it.
+recorded in the manifest accepts no new pushes until its keys are
+recorded once, by an explicit command (`rekey`), from a device that can
+read it.
 
 A vault encrypted to post-quantum keys is format version 3. A vault
 moves there by replacing its whole key list in one compaction, because
