@@ -20,7 +20,7 @@ See [the decision record](docs/adr/2026-12-03-age-native-post-quantum.md).
   header over 64 KiB or 64 stanzas is refused before age parses it, and
   age parses the rest with its fast parser. That is about 40
   post-quantum devices per vault; a write that would go over refuses
-  too. notedog's phone uses the same limits.
+  too.
 - Once every vault of a repository is version 3, `info` reminds you to
   delete the classic key.
 
