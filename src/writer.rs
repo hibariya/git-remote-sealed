@@ -186,7 +186,7 @@ impl fmt::Display for WriteError {
                     f,
                     "this vault was written before recipients were recorded in the manifest, so no write (a push, enroll, revoke or compact) can know whom to encrypt to. \
                      Record them with `git-remote-sealed rekey <key-or-file>...`, naming every key the vault should have (this device's is added for you); \
-                     run it without --yes first to see the plan. The manifest ciphertext is encrypted to {ciphertext}"
+                     run it without --apply first to see the plan. The manifest ciphertext is encrypted to {ciphertext}"
                 )
             }
             WriteError::UnsupportedRecipient(fp) => write!(

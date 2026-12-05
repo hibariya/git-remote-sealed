@@ -638,7 +638,7 @@ fn rekey_records_the_keys_of_a_pre_recipient_vault_then_pushes_resume() {
     let tip = fx.remote.tip("main");
     let (fp_a, fp_b) = (fingerprint(&fx.key_a), fingerprint(&fx.key_b));
 
-    // Without --yes: the plan, nothing written.
+    // Without --apply: the plan, nothing written.
     let out = cli(&dest, &fx.id_a, &["rekey", &fx.key_b, "--remote", "origin"]);
     assert_ok(&out, "rekey plan");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -654,7 +654,7 @@ fn rekey_records_the_keys_of_a_pre_recipient_vault_then_pushes_resume() {
         "{text}"
     );
     assert!(
-        text.contains("Nothing written. Run again with --yes"),
+        text.contains("Nothing written. Run again with --apply"),
         "{text}"
     );
     assert!(!text.contains(&fx.key_b), "keys by fingerprint: {text}");
@@ -664,9 +664,9 @@ fn rekey_records_the_keys_of_a_pre_recipient_vault_then_pushes_resume() {
     let out = cli(
         &dest,
         &fx.id_a,
-        &["rekey", "--yes", &fx.key_b, "--remote", "origin"],
+        &["rekey", "--apply", &fx.key_b, "--remote", "origin"],
     );
-    assert_ok(&out, "rekey --yes");
+    assert_ok(&out, "rekey --apply");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("rekeyed origin"), "{text}");
     assert!(text.contains("encrypted to 2 recipient(s)"), "{text}");
@@ -688,7 +688,7 @@ fn rekey_records_the_keys_of_a_pre_recipient_vault_then_pushes_resume() {
     let out = cli(
         &dest,
         &fx.id_a,
-        &["rekey", "--yes", &fx.key_b, "--remote", "origin"],
+        &["rekey", "--apply", &fx.key_b, "--remote", "origin"],
     );
     assert_ok(&out, "second rekey");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -735,7 +735,7 @@ fn a_pre_recipient_vault_can_go_straight_to_version_3() {
     let out = cli(
         &dest,
         &fx.id_a,
-        &["rekey", "--yes", &b_pq, "--remote", "origin"],
+        &["rekey", "--apply", &b_pq, "--remote", "origin"],
     );
     assert_ok(&out, "rekey to post-quantum keys");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -757,7 +757,7 @@ fn rekey_to_fewer_keys_names_both_counts() {
     // be determined and the new set is smaller, implementations MUST refuse
     // unless the user confirms explicitly, and the confirmation MUST be
     // told both counts and that the left-out keys can no longer read the
-    // result." Here the plan tells them, and --yes is the confirmation.
+    // result." Here the plan tells them, and --apply is the confirmation.
     // The lost-device case: device B is gone, its key with it.
     let fx = Fixture021::restore("r-021-smaller");
     let dest = fx.clone_ok(&fx.id_a, "clone-a");
@@ -771,8 +771,8 @@ fn rekey_to_fewer_keys_names_both_counts() {
     assert_eq!(fx.remote.tip("main"), tip);
     assert!(fx.manifest().is_pre_recipient());
 
-    let out = cli(&dest, &fx.id_a, &["rekey", "--yes", "--remote", "origin"]);
-    assert_ok(&out, "rekey --yes with a smaller set");
+    let out = cli(&dest, &fx.id_a, &["rekey", "--apply", "--remote", "origin"]);
+    assert_ok(&out, "rekey --apply with a smaller set");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains(smaller), "the plan is shown first: {text}");
     assert!(text.contains("encrypted to 1 recipient(s)"), "{text}");
@@ -814,7 +814,7 @@ fn zero_ref_pre_recipient_vault_rekeys_to_a_manifest_only_generation() {
     let out = cli(
         &src.dir,
         &id_file,
-        &["rekey", "--yes", "--remote", "origin"],
+        &["rekey", "--apply", "--remote", "origin"],
     );
     assert_ok(&out, "rekey of a zero-ref vault");
     let text = String::from_utf8_lossy(&out.stdout);
