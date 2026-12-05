@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use crate::keys::{Identity, Recipient};
 
@@ -26,6 +26,69 @@ impl fmt::Display for CryptError {
 
 impl std::error::Error for CryptError {}
 
+/// The largest age header this implementation reads, and the most
+/// recipient stanzas in it (grease included). age 0.13 parses a header in
+/// time that grows with the square of its size, and the header comes from
+/// the host, so a host could make every fetch spin. 64 KiB holds about 40
+/// post-quantum recipients (about 1.6 KiB of stanza each); FORMAT.md sets
+/// no limit. notedog's phone uses the same two numbers, so neither writes
+/// a file the other refuses.
+pub const MAX_HEADER_BYTES: u64 = 64 * 1024;
+pub const MAX_STANZAS: usize = 64;
+/// An age stanza body line is at most 64 columns; a shorter one ends the body.
+const BODY_COLUMNS: usize = 64;
+
+/// Read an age header from `input` without letting age see it first: at
+/// most `MAX_HEADER_BYTES`, in age's own line grammar (a version line,
+/// stanzas of `-> ` plus body lines, then the `--- ` MAC line). Returns the
+/// header bytes, MAC line included; `input` is left at the payload.
+fn read_header<R: BufRead>(input: &mut R) -> Result<Vec<u8>, String> {
+    let mut limited = input.take(MAX_HEADER_BYTES);
+    let mut header = Vec::new();
+    let (mut first, mut in_body, mut stanzas) = (true, false, 0usize);
+    loop {
+        let start = header.len();
+        let n = limited
+            .read_until(b'\n', &mut header)
+            .map_err(|e| e.to_string())?;
+        if n == 0 || header.last() != Some(&b'\n') {
+            return Err(format!(
+                "age header is longer than {MAX_HEADER_BYTES} bytes or has no end"
+            ));
+        }
+        let text = &header[start..header.len() - 1];
+        if first {
+            first = false; // the version line; age checks its text
+        } else if text.starts_with(b"-> ") {
+            stanzas += 1;
+            if stanzas > MAX_STANZAS {
+                return Err(format!(
+                    "age header has more than {MAX_STANZAS} recipient stanzas"
+                ));
+            }
+            in_body = true;
+        } else if text.starts_with(b"--- ") {
+            return Ok(header);
+        } else if !in_body {
+            return Err("age header has a line outside any stanza".into());
+        } else if text.len() > BODY_COLUMNS {
+            return Err(format!(
+                "age header has a stanza line wider than {BODY_COLUMNS} columns"
+            ));
+        } else if text.len() < BODY_COLUMNS {
+            in_body = false;
+        }
+    }
+}
+
+/// A writer refuses a file its own reader would refuse: too many
+/// recipients for one header.
+fn check_written_header(prefix: &[u8]) -> Result<(), CryptError> {
+    read_header(&mut &prefix[..])
+        .map(|_| ())
+        .map_err(|e| CryptError::Encrypt(format!("too many recipients for one file: {e}")))
+}
+
 /// Encrypt `plaintext` to the recipient set (§5: one or more recipients,
 /// binary age v1 output).
 pub fn encrypt(recipients: &[Recipient], plaintext: &[u8]) -> Result<Vec<u8>, CryptError> {
@@ -41,7 +104,28 @@ pub fn encrypt(recipients: &[Recipient], plaintext: &[u8]) -> Result<Vec<u8>, Cr
     writer
         .finish()
         .map_err(|e| CryptError::Encrypt(e.to_string()))?;
+    check_written_header(&ciphertext)?;
     Ok(ciphertext)
+}
+
+/// Passes bytes through to `inner` and keeps the first ones: enough to
+/// check the header a streaming encrypt wrote.
+struct HeaderTap<W> {
+    inner: W,
+    prefix: Vec<u8>,
+}
+
+impl<W: Write> Write for HeaderTap<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        let room = (MAX_HEADER_BYTES as usize + 1).saturating_sub(self.prefix.len());
+        self.prefix.extend_from_slice(&buf[..n.min(room)]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Streaming encrypt: `input` to `output` without holding either side in
@@ -56,15 +140,20 @@ pub fn encrypt_stream<R: Read, W: Write>(
 ) -> Result<(u64, W), CryptError> {
     let encryptor = age::Encryptor::with_recipients(recipients.iter().map(Recipient::as_age))
         .map_err(|e| CryptError::Encrypt(e.to_string()))?;
+    let tap = HeaderTap {
+        inner: output,
+        prefix: Vec::new(),
+    };
     let mut writer = encryptor
-        .wrap_output(output)
+        .wrap_output(tap)
         .map_err(|e| CryptError::Encrypt(e.to_string()))?;
     let n =
         std::io::copy(&mut input, &mut writer).map_err(|e| CryptError::Encrypt(e.to_string()))?;
-    let output = writer
+    let tap = writer
         .finish()
         .map_err(|e| CryptError::Encrypt(e.to_string()))?;
-    Ok((n, output))
+    check_written_header(&tap.prefix)?;
+    Ok((n, tap.inner))
 }
 
 pub use crate::keys::{PQ_TAG, X25519_TAG};
@@ -196,12 +285,20 @@ pub fn decrypt(identities: &[Identity], ciphertext: &[u8]) -> Result<Vec<u8>, Cr
 /// age fails loudly before `output` is complete if the ciphertext was
 /// tampered with, so callers MUST treat an error as "discard the output",
 /// never as a partial success.
+///
+/// The header is checked against `MAX_HEADER_BYTES` / `MAX_STANZAS` before
+/// age parses it, and age gets its buffered parser: `Decryptor::new`
+/// re-parses the header from its start for every chunk it reads.
 pub fn decrypt_stream<R: Read, W: Write>(
     identities: &[Identity],
     input: R,
     output: &mut W,
 ) -> Result<u64, CryptError> {
-    let decryptor = age::Decryptor::new(input).map_err(|e| CryptError::Decrypt(e.to_string()))?;
+    let mut input = BufReader::new(input);
+    let header = read_header(&mut input).map_err(CryptError::Decrypt)?;
+    let input = BufReader::new(std::io::Cursor::new(header).chain(input));
+    let decryptor =
+        age::Decryptor::new_buffered(input).map_err(|e| CryptError::Decrypt(e.to_string()))?;
     let mut reader = decryptor
         .decrypt(identities.iter().map(Identity::as_age))
         .map_err(|e| CryptError::Decrypt(e.to_string()))?;
@@ -352,5 +449,116 @@ mod pq_tests {
                 .to_string(),
             "2 post-quantum key(s)"
         );
+    }
+
+    fn decrypt_err(ct: &[u8]) -> String {
+        let id = Identity::generate_pq();
+        decrypt(std::slice::from_ref(&id), ct)
+            .expect_err("refused")
+            .to_string()
+    }
+
+    #[test]
+    fn a_huge_junk_header_is_refused_before_age_parses_it() {
+        // Unchecked, age 0.13 needs minutes to hours for this (quadratic),
+        // and the header comes from the host.
+        let mut junk = b"age-encryption.org/v1\n".to_vec();
+        while junk.len() < 1 << 20 {
+            junk.extend_from_slice(b"-> junk a\nYWJj\n");
+        }
+        junk.extend_from_slice(b"--- AAAA\n");
+        let started = std::time::Instant::now();
+        let e = decrypt_err(&junk);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(e.contains("more than 64 recipient stanzas"), "{e}");
+
+        // Few stanzas, but no end within the cap.
+        let long = [
+            b"age-encryption.org/v1\n-> X25519 a\n".to_vec(),
+            vec![b'A'; 70_000],
+            b"\n--- AAAA\n".to_vec(),
+        ]
+        .concat();
+        let e = decrypt_err(&long);
+        assert!(e.contains("longer than 65536 bytes"), "{e}");
+    }
+
+    #[test]
+    fn the_worst_headers_under_the_cap_parse_fast() {
+        // Shapes the cap lets through, each just under it. The unbuffered
+        // parser took 0.7 to 2.8 s on these in a release build.
+        let head = b"age-encryption.org/v1\n".to_vec();
+        let mut long_args = head.clone();
+        long_args.extend_from_slice(b"-> x");
+        while long_args.len() < 60_000 {
+            long_args.extend_from_slice(b" a");
+        }
+        long_args.extend_from_slice(b"\nYWJj\n--- AAAA\n");
+        let mut long_body = head.clone();
+        long_body.extend_from_slice(b"-> x a\n");
+        while long_body.len() < 64_500 {
+            long_body.extend_from_slice(&[b'A'; 64]);
+            long_body.push(b'\n');
+        }
+        long_body.extend_from_slice(b"YWJj\n--- AAAA\n");
+        let mut many_args = head;
+        for _ in 0..64 {
+            many_args.extend_from_slice(b"-> x");
+            for _ in 0..450 {
+                many_args.extend_from_slice(b" a");
+            }
+            many_args.extend_from_slice(b"\nYWJj\n");
+        }
+        many_args.extend_from_slice(b"--- AAAA\n");
+        for (name, ct) in [
+            ("args", long_args),
+            ("body", long_body),
+            ("many", many_args),
+        ] {
+            let started = std::time::Instant::now();
+            decrypt_err(&ct);
+            let took = started.elapsed();
+            // Loose enough for a debug build; the unbuffered parser fails it.
+            assert!(took < std::time::Duration::from_secs(2), "{name}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn junk_of_short_lines_stops_at_its_first_line() {
+        let mut junk = b"age-encryption.org/v1\n-> x aaaa\nYWJj\n".to_vec();
+        while junk.len() < 65_000 {
+            junk.extend_from_slice(b"A\n");
+        }
+        junk.extend_from_slice(b"--- AAAA\n");
+        let started = std::time::Instant::now();
+        let e = decrypt_err(&junk);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(e.contains("outside any stanza"), "{e}");
+    }
+
+    #[test]
+    fn the_writer_refuses_a_set_the_reader_would_refuse() {
+        // One grease stanza comes on top, so 63 classic keys sit on the
+        // edge; 60 always fit and 64 never do. Both encrypt paths check.
+        let ids: Vec<Identity> = (0..64).map(|_| Identity::generate_x25519()).collect();
+        let rcpts: Vec<Recipient> = ids.iter().map(Identity::to_public).collect();
+        let ct = encrypt(&rcpts[..60], b"x").expect("60 fit");
+        assert_eq!(decrypt(&ids[59..60], &ct).expect("decrypt"), b"x");
+        let e = encrypt(&rcpts, b"x").expect_err("64 do not").to_string();
+        assert!(e.contains("too many recipients"), "{e}");
+        let e = encrypt_stream(&rcpts, &b"x"[..], Vec::new())
+            .expect_err("64 do not, streaming either")
+            .to_string();
+        assert!(e.contains("too many recipients"), "{e}");
+    }
+
+    #[test]
+    fn forty_post_quantum_recipients_fit_under_the_cap() {
+        let ids: Vec<Identity> = (0..40).map(|_| Identity::generate_pq()).collect();
+        let rcpts: Vec<Recipient> = ids.iter().map(Identity::to_public).collect();
+        let (_, ct) = encrypt_stream(&rcpts, &b"many devices"[..], Vec::new()).expect("fits");
+        let mut out = Vec::new();
+        decrypt_stream(&ids[39..], &ct[..], &mut out).expect("decrypt");
+        assert_eq!(out, b"many devices");
     }
 }

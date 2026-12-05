@@ -16,6 +16,11 @@ See [the decision record](docs/adr/2026-12-03-age-native-post-quantum.md).
   post-quantum keys".
 - Keys are shown by a short fingerprint (`uci5-27qo-5hlc-w5ix`), and
   commands take keys from a file or stdin. `revoke` takes a fingerprint.
+- A host can no longer make a fetch spin on a huge age header. A
+  header over 64 KiB or 64 stanzas is refused before age parses it, and
+  age parses the rest with its fast parser. That is about 40
+  post-quantum devices per vault; a write that would go over refuses
+  too. notedog's phone uses the same limits.
 - Once every vault of a repository is version 3, `info` reminds you to
   delete the classic key.
 
@@ -31,6 +36,8 @@ Breaking:
   needs the part after the colon.
 - `sealed.recipients` and `sealed.allow-recipient-shrink` are no longer
   read. A value left behind prints a note.
+- A file encrypted to more than about 60 classic or 40 post-quantum
+  keys is refused (the header limit above).
 - A vault never goes back to version 2. A classic-only vault is a new
   vault, pushed with an identity file that holds only the classic key.
 
