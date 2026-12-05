@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="A git remote helper that encrypts your whole repository with age before it reaches the remote.">
+<meta name="description" content="A git remote helper that encrypts your whole repository with age, using post-quantum keys, before it reaches the remote.">
 <title>git-remote-sealed</title>
 <meta property="og:type" content="website">
 <meta property="og:title" content="git-remote-sealed">
-<meta property="og:description" content="A git remote helper that encrypts your whole repository with age before it reaches the remote.">
+<meta property="og:description" content="A git remote helper that encrypts your whole repository with age, using post-quantum keys, before it reaches the remote.">
 <meta property="og:url" content="https://git-remote-sealed.hibariya.org/">
 <meta property="og:image" content="https://git-remote-sealed.hibariya.org/og.png">
 <meta property="og:image:width" content="1200">
@@ -53,6 +53,7 @@ a:focus-visible { outline: 2px solid oklch(0.45 0.13 30); outline-offset: 2px; }
       <section>
         <h2 style="font: inherit; font-weight: 600; margin: 0;">DESCRIPTION</h2>
         <p style="margin: 0; padding-left: clamp(0px, 5vw, 56px); max-width: 68ch;">Your repository stays normal on your machine. The remote (the "vault") stores only encrypted files. The host (GitHub, or any other git server) cannot see file contents, file names, branch names, or history.</p>
+        <p style="margin: 12px 0 0; padding-left: clamp(0px, 5vw, 56px); max-width: 68ch;">Keys made with keygen are post-quantum: age's hybrid ML-KEM-768 + X25519. Someone who keeps a copy of your vault today cannot read it later with a quantum computer. A vault made with 0.3.x <a href="https://github.com/hibariya/git-remote-sealed#moving-a-vault-to-post-quantum-keys">moves over with rekey</a>.</p>
       </section>
       <section>
         <h2 style="font: inherit; font-weight: 600; margin: 0;">DEMO</h2>
